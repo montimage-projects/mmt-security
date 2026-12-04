@@ -19,6 +19,10 @@
     Ethernet padding (an event that reads it is then never evaluated), and ip.p_payload would copy the IP
     payload of every packet, TCP included, into each message, leaving no room for the reassembled TCP
     streams other rules read.
+    Expression order matters (#74): the engine indexes pending instances by the equalities `att == att.N`
+    of an event only when no embedded-function call precedes them (compile_rule: "not indexed by instance
+    key"), so `#em27_probe(...) == 1` stays the last conjunct of each event. With the call first, events
+    2-4 were unindexed and every UDP message evaluated the guard of every pending instance.
 -->
 
 <property value="THEN" delay_units="ms" delay_min="0+" delay_max="10" property_id="27" type_property="ATTACK" 
@@ -30,15 +34,15 @@
              boolean_expression="(((ip.proto_id == 17)&amp;&amp;(ip.src == ip.client_addr))&amp;&amp;(#em27_probe(udp.p_data, ip.dst) == 1))"/>
       <event value="COMPUTE" event_id="2" 
              description="UDP packet header with another destination port field set (2)"
-             boolean_expression="((((ip.proto_id == 17)&amp;&amp;(ip.src == ip.client_addr))&amp;&amp;(#em27_probe(udp.p_data, ip.dst) == 1))&amp;&amp;((udp.dest_port != udp.dest_port.1)&amp;&amp;((ip.dst == ip.dst.1)&amp;&amp;(ip.src == ip.src.1))))"/>
+             boolean_expression="((((ip.proto_id == 17)&amp;&amp;(ip.src == ip.client_addr))&amp;&amp;((udp.dest_port != udp.dest_port.1)&amp;&amp;((ip.dst == ip.dst.1)&amp;&amp;(ip.src == ip.src.1))))&amp;&amp;(#em27_probe(udp.p_data, ip.dst) == 1))"/>
     </operator>
     <operator value="THEN" delay_units="ms" delay_min="0+" delay_max="10">
       <event value="COMPUTE" event_id="3" 
              description="UDP packet header with another destination port field set (3)"
-             boolean_expression="((((ip.proto_id == 17)&amp;&amp;(ip.src == ip.client_addr))&amp;&amp;(#em27_probe(udp.p_data, ip.dst) == 1))&amp;&amp;((udp.dest_port != udp.dest_port.2)&amp;&amp;((udp.dest_port != udp.dest_port.1)&amp;&amp;((ip.dst == ip.dst.1)&amp;&amp;(ip.src == ip.src.1)))))"/>
+             boolean_expression="((((ip.proto_id == 17)&amp;&amp;(ip.src == ip.client_addr))&amp;&amp;((udp.dest_port != udp.dest_port.2)&amp;&amp;((udp.dest_port != udp.dest_port.1)&amp;&amp;((ip.dst == ip.dst.1)&amp;&amp;(ip.src == ip.src.1)))))&amp;&amp;(#em27_probe(udp.p_data, ip.dst) == 1))"/>
       <event value="COMPUTE" event_id="4"
              description="UDP packet header with another destination port field set (4)"
-             boolean_expression="((((ip.proto_id == 17)&amp;&amp;(ip.src == ip.client_addr))&amp;&amp;(#em27_probe(udp.p_data, ip.dst) == 1))&amp;&amp;((udp.dest_port != udp.dest_port.3)&amp;&amp;((udp.dest_port != udp.dest_port.2)&amp;&amp;((udp.dest_port != udp.dest_port.1)&amp;&amp;((ip.dst == ip.dst.1)&amp;&amp;(ip.src == ip.src.1))))))"/>
+             boolean_expression="((((ip.proto_id == 17)&amp;&amp;(ip.src == ip.client_addr))&amp;&amp;((udp.dest_port != udp.dest_port.3)&amp;&amp;((udp.dest_port != udp.dest_port.2)&amp;&amp;((udp.dest_port != udp.dest_port.1)&amp;&amp;((ip.dst == ip.dst.1)&amp;&amp;(ip.src == ip.src.1))))))&amp;&amp;(#em27_probe(udp.p_data, ip.dst) == 1))"/>
     </operator>
 </property>
 <embedded_functions><![CDATA[
