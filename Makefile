@@ -342,11 +342,11 @@ compile_rule: $(GEN_OBJS)
 	@echo "[COMPILE] $(MAIN_GEN_PLUGIN)"
 	$(QUIET) $(CC) -o $(MAIN_GEN_PLUGIN) $(GEN_CLDFLAGS) $^ $(LIBS) 
 	
-sec_server: $(LIB_OBJS)  $(SRCDIR)/main_sec_server.o
+sec_server: $(LIB_OBJS)  $(SRCDIR)/main_sec_server.o | --prune-issue53-rules
 	@echo "[COMPILE] $@"
 	$(QUIET) $(CC) -Wl,--export-dynamic -o $(MAIN_SEC_SERVER)  $(CFLAGS)  $(CLDFLAGS) $^ $(LIBS)
 	
-standalone:  $(MMT_DPI_DIR) $(LIB_OBJS)  $(SRCDIR)/main_sec_standalone.o $(RULE_OBJS) --refresh-plugin-engine
+standalone:  $(MMT_DPI_DIR) $(LIB_OBJS)  $(SRCDIR)/main_sec_standalone.o $(RULE_OBJS) --refresh-plugin-engine | --prune-issue53-rules
 	@echo "[COMPILE] $@"
 	$(QUIET) $(CC) -Wl,--export-dynamic -o $(MAIN_STAND_ALONE) $(CLDFLAGS) $(LIB_OBJS)  $(RULE_OBJS)  $(SRCDIR)/main_sec_standalone.o $(LIBS) -lpcap  -l:libmmt_core.so 
 
@@ -441,7 +441,7 @@ endif
 rules/%.so: rules/%.xml compile_rule $(FLAVOR_DEP)
 	$(QUIET) ./$(MAIN_GEN_PLUGIN) rules/$*.so rules/$*.xml $(if $(RULE_GCC_ARGS),"$(RULE_GCC_ARGS)")
 	
-sample_rules: $(SAMPLE_RULES)
+sample_rules: $(SAMPLE_RULES) | --prune-issue53-rules
 
 
 # create a temporal folder
@@ -642,6 +642,16 @@ ISSUE53_REQUIRED_PLUGIN_SO := libmmt_tcpip.so mmtp_modbus_example.so \
 # MMT_DPI_EFFECTIVE_PLUGINS_DIR is computed once near the top of this file;
 # reusing it here keeps the rows make check runs tied to exactly the plugin
 # directory whose *.so content invalidates the build.
+# Going back to stock cannot rebuild the seven rules - their .xml stays in
+# rules/properties_all/, never under rules/ - so their stale .so files would
+# sit in rules/ forever, where the runtime scanner loads them and copy_files
+# ships them although the regenerated header no longer knows their attribute
+# ids (fork #77 review). --prune-issue53-rules removes exactly those generated
+# files whenever a required plugin is absent; it is an order-only prerequisite
+# of the goals that build or ship rules (sample_rules, standalone, sec_server,
+# hence _prepare, all, copy_files, install, deb, rpm and the check targets), so
+# it runs before them without making them rebuild merely because it ran. While
+# the plugins are present it expands to no recipe and removes nothing.
 ISSUE53_PLUGINS_PRESENT := $(shell \
 	dir="$(MMT_DPI_EFFECTIVE_PLUGINS_DIR)"; \
 	if [ -n "$$dir" ]; then \
@@ -676,6 +686,18 @@ _prepare: compile_rule standalone sample_rules $(ISSUE53_RULE_TARGETS)
 # has every required library. Same compile_rule invocation as rules/%.so above.
 $(ISSUE53_RULE_SO): rules/%.so: rules/properties_all/%.xml compile_rule $(FLAVOR_DEP)
 	$(QUIET) ./$(MAIN_GEN_PLUGIN) rules/$*.so rules/properties_all/$*.xml $(if $(RULE_GCC_ARGS),"$(RULE_GCC_ARGS)")
+
+# Prune the generated rules/*.so of rules 233-239 once the plugins they were
+# compiled against are gone (see the comment above ISSUE53_PLUGINS_PRESENT).
+# Order-only prerequisite only: never list it as a normal prerequisite, which
+# would rebuild its targets on every make.
+.PHONY: --prune-issue53-rules
+--prune-issue53-rules:
+ifneq ($(ISSUE53_PLUGINS_PRESENT),1)
+	$(QUIET) for so in $(ISSUE53_RULE_SO); do \
+		if [ -f "$$so" ]; then echo "[PRUNE] $$so"; $(RM) "$$so"; fi; \
+	done
+endif
 
 # The supplied validation suite has no Modbus exception attack capture. This
 # generated trace is test input created at build time; it is not a committed
