@@ -71,8 +71,7 @@ done
 # stale outputs of the source dir must not leak into the scratch build
 find "$B" -name "*.o" -delete
 rm -f "$B"/mmt_sec_standalone "$B"/mmt_sec_server "$B"/compile_rule \
-	"$B"/rule_info "$B"/rules/*.so "$B"/.build-flavor \
-	"$B"/check/pcap/plugin.239.modbus-exception-burst.attack.pcap
+	"$B"/rule_info "$B"/rules/*.so "$B"/.build-flavor
 
 # Start from the same plugin directory content minus the three protocol
 # plugins: SDK plugins such as libmmt_tcpip.so stay constant across both legs,
@@ -140,8 +139,8 @@ grep -q 'MODBUS_EXAMPLE' "$B/src/dpi/mmt_dpi.h" || \
 # The rows must now be part of make check (the same conditional as before),
 # then build the engine and run every plugin row once, sequentially: the row
 # recipes share /tmp/mmt-security*.csv. The expected row list is read from the
-# makefile rather than the pcap glob because rule 239's attack input is
-# generated only as a prerequisite of its row.
+# makefile rather than the pcap glob because the plugin rows are conditional
+# on the effective plugin directory.
 names=$(make_var NAMES)
 rows=()
 for row in $(make_var ISSUE53_TEST_NAMES); do

@@ -8,13 +8,14 @@
 
      Attack: An unauthorized S7comm client writes controller memory or issues PLC control/stop functions.
      Signal: client-to-server s7comm function 5, 40 or 41 on TCP destination port 102; distinctive because benign monitoring in the validation traffic uses Read Var and setup functions only.
-     Sources: https://attack.mitre.org/techniques/T0858/; detection: none found - searched public S7comm security guidance and the supplied lab documentation
-     References: ATT&CK T0855, T0858; CVE none found
+     Sources: https://attack.mitre.org/techniques/T1692/001/; https://attack.mitre.org/techniques/T0858/; detection: none found - searched public S7comm security guidance and the supplied lab documentation
+     References: ATT&CK T1692.001, T0858; CVE none found
 
      Attack: Write Var (parameter function 0x05) changes controller memory. PI service/function 0x28
      and PLC Stop/function 0x29 are engineering or operating-mode control functions; stopping a PLC
-     halts its program and forces outputs off. These are ATT&CK for ICS T0855 (Unauthorized Command
-     Message) and T0858 (Change Operating Mode).
+     halts its program and forces outputs off. These are ATT&CK for ICS T1692.001 (Unauthorized
+     Message: Command Message; legacy T0855, Unauthorized Command Message) and T0858 (Change
+     Operating Mode).
 
      Signal: a client-to-server S7comm Job carrying parameter function 5, 40 (0x28) or 41 (0x29),
      identified by TCP destination port 102. Responses, whose destination is the client's ephemeral
@@ -40,8 +41,8 @@
      3d5f611e381fc29a65895db5a66174f300afebda4b898562e2d7b873f5cce72d has Read Var traffic and neither.
 
      Sources fetched/read: Wireshark epan/dissectors/packet-s7comm.c (S7COMM_FUNCPISERVICE 0x28,
-     S7COMM_FUNC_PLC_STOP 0x29, Read Var 0x04 and Write Var 0x05); MITRE ATT&CK for ICS T0855 and
-     T0858 (https://attack.mitre.org/techniques/T0855/, /T0858/); mmt-plugin-generator
+     S7COMM_FUNC_PLC_STOP 0x29, Read Var 0x04 and Write Var 0x05); MITRE ATT&CK for ICS T1692.001 and
+     T0858 (https://attack.mitre.org/techniques/T1692/001/, /T0858/); mmt-plugin-generator
      examples/s7comm_ext plugin.yaml and examples/README.md; the lab attack.md/verify.json named
      above. CVE: none found - searched MITRE CVE and the issue/lab references for a protocol-abuse CVE.
 -->

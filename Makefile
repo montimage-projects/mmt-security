@@ -603,7 +603,7 @@ clean: clean-rules
 	$(QUIET) $(RM) $(LIB_NAME).* $(MAIN_OBJS) $(LIB_OBJS) $(OUTPUT) test.* \
 			$(SRCDIR)/lib/*.gen.o $(SRCDIR)/*.gen.o \
 			$(MAIN_DPI) $(MAIN_GEN_PLUGIN) $(MAIN_PLUGIN_INFO) $(MAIN_STAND_ALONE) $(MAIN_SEC_SERVER)\
-			$(RULE_OBJS) $(TMP_DIR) $(FLAVOR_STAMP) check/pcap/plugin.239.modbus-exception-burst.attack.pcap
+			$(RULE_OBJS) $(TMP_DIR) $(FLAVOR_STAMP)
 
 clean-all: clean
 	$(QUIET) $(RM) $(MMT_DPI_HEADER) $(MMT_DPI_HEADER).new*
@@ -635,6 +635,7 @@ ISSUE53_TEST_NAMES := plugin.233.modbus-unauth-write.attack \
 	plugin.236.mqtt-wildcard-subscribe.benign plugin.237.mqtt-clientid-clone.attack \
 	plugin.237.mqtt-clientid-clone.benign plugin.238.mqtt-connect-flood.attack \
 	plugin.238.mqtt-connect-flood.benign plugin.239.modbus-exception-burst.attack \
+	plugin.239.modbus-exception-burst.benign \
 	plugin.modbus-polling.benign plugin.mqtt-benign.benign
 NAMES := $(filter-out $(ISSUE53_TEST_NAMES),$(sort $(patsubst check/pcap/%.pcap,%, $(wildcard check/pcap/*.pcap))))
 ISSUE53_REQUIRED_PLUGIN_SO := libmmt_tcpip.so mmtp_modbus_example.so \
@@ -699,11 +700,6 @@ ifneq ($(ISSUE53_PLUGINS_PRESENT),1)
 	done
 endif
 
-# The supplied validation suite has no Modbus exception attack capture. This
-# generated trace is test input created at build time; it is not a committed
-# pcap and the target is used only when the plugin-dependent checks are enabled.
-check/pcap/plugin.239.modbus-exception-burst.attack.pcap: check/plugin_traces/make_modbus_exception_pcap.py
-	$(QUIET) python3 check/plugin_traces/make_modbus_exception_pcap.py $@ 10
 check/expect/%.csv :
 	@echo "  => not found expected result: $@"
 	@exit 1
@@ -726,8 +722,12 @@ _check.%: _print.% check/expect/%.csv check/pcap/%.pcap
 	$(QUIET) cat /tmp/mmt-security-expect-rule-id.csv
 #get only verdicts of the rules listed in the expected file (exact rule-id match, e.g. ^(4|5|56),)
 # an empty expected file keeps every alert, i.e. the test expects no alert at all
+# a positive plugin row instead matches every plugin rule 233-239: the same diff
+# then proves the expected rule fired the expected number of times and no other
+# plugin rule alerted; other rows keep their exact expected ids
 # grep exits 1 when nothing matches (no alert of these rules): not an error
 	$(QUIET) bash -c 'ids=$$(grep -v "^$$" /tmp/mmt-security-expect-rule-id.csv | paste -sd "|"); \
+		case "$*" in plugin.*) [ -z "$$ids" ] || ids="233|234|235|236|237|238|239" ;; esac; \
 		if [ -z "$$ids" ]; then cp /tmp/mmt-security-res.csv /tmp/mmt-security-result.csv; \
 		else grep -E "^($$ids)," /tmp/mmt-security-res.csv > /tmp/mmt-security-result.csv; [ $$? -le 1 ]; fi'
 	$(QUIET) wc -l /tmp/mmt-security-expect.csv
