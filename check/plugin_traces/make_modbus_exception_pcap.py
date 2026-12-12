@@ -63,7 +63,7 @@ def ethernet_packet(frame_id, src_ip, dst_ip, sport, dport, seq, ack, flags, pay
 def request_adu(transaction_id):
     # Read Holding Registers, start address 40000, quantity 1. MBAP length is
     # unit identifier (1) + function/data PDU (5) = 6.
-    return struct.pack("!HHHBHHH", transaction_id, 0, 6, 1, 3, 40000, 1)
+    return struct.pack("!HHHBBHH", transaction_id, 0, 6, 1, 3, 40000, 1)
 
 
 def exception_adu(transaction_id):

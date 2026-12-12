@@ -217,7 +217,7 @@ against the pcap files in `check/pcap/`
 
 `check/pcap/X.opt`, if it exists, gives more options of `mmt_sec_standalone` for `check/pcap/X.pcap`, e.g., `-R -g`.
 
-When `MMT_DPI_PLUGINS_DIR` points to a folder containing the Modbus, S7comm and MQTT protocol plugins, `make check` also compiles rules 233-239 from `rules/properties_all/` and runs the `plugin.*` attack and benign captures. Without those plugins it skips only those plugin-dependent checks. See `doc/rule.md`, section 7.
+When the plugin directory scanned by mmt-dpi contains `libmmt_tcpip.so` and the Modbus, S7comm and MQTT protocol plugins, `make check` also compiles rules 233-239 from `rules/properties_all/` and runs the `plugin.*` attack and benign captures. The scanned directory is `$(MMT_BASE)/plugins` when `MMT_DPI_PLUGINS_DIR` is empty or unset, or that variable's value when it is absolute; a relative value makes mmt-dpi scan no plugin directory. An override replaces the whole plugin directory rather than extending it, so it must link or copy `libmmt_tcpip.so` (and any other SDK plugins the run needs) beside the three protocol plugins. Without those plugins `make check` skips only those plugin-dependent checks. See `doc/rule.md`, section 7.
 
 The log of each run can be found in `/tmp/` 
 

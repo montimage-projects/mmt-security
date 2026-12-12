@@ -578,10 +578,14 @@ clean-all: clean
 # Auto test 
 ################################################################################
 # Rules 233-239 depend on the Modbus, S7comm and MQTT plugins. They can compile
-# only when mmt_dpi.h was generated while those plugins were visible to mmt-dpi,
-# so their positive checks are enabled only when all three plugin libraries are
-# present in MMT_DPI_PLUGINS_DIR. In a stock mmt-dpi environment the pcaps stay
-# in check/pcap but make check skips them and still exercises the shipped rules.
+# only when mmt_dpi.h was generated while those plugins were visible to mmt-dpi.
+# libmmt_core scans MMT_DPI_PLUGINS_DIR only when it is absolute; when the
+# variable is empty or unset it scans $(MMT_BASE)/plugins, and when it is
+# relative it scans no plugin directory. An override replaces the whole plugin
+# directory rather than extending it, so the SDK's libmmt_tcpip.so must be
+# linked or copied there beside the three example plugins. In a stock mmt-dpi
+# environment the pcaps stay in check/pcap but make check skips them and still
+# exercises the shipped rules.
 ISSUE53_RULE_STEMS := 233.modbus_unauthorized_write 234.modbus_request_flood \
 	235.s7comm_write_stop 236.mqtt_wildcard_subscribe 237.mqtt_clientid_clone \
 	238.mqtt_connect_flood 239.modbus_exception_burst
@@ -595,11 +599,21 @@ ISSUE53_TEST_NAMES := plugin.233.modbus-unauth-write.attack \
 	plugin.238.mqtt-connect-flood.benign plugin.239.modbus-exception-burst.attack \
 	plugin.modbus-polling.benign plugin.mqtt-benign.benign
 NAMES := $(filter-out $(ISSUE53_TEST_NAMES),$(sort $(patsubst check/pcap/%.pcap,%, $(wildcard check/pcap/*.pcap))))
+ISSUE53_REQUIRED_PLUGIN_SO := libmmt_tcpip.so mmtp_modbus_example.so \
+	mmtp_s7comm_ext_example.so mmtp_mqtt_ext_example.so
 ISSUE53_PLUGINS_PRESENT := $(shell \
-	if [ -n "$(MMT_DPI_PLUGINS_DIR)" ] \
-		&& [ -f "$(MMT_DPI_PLUGINS_DIR)/mmtp_modbus_example.so" ] \
-		&& [ -f "$(MMT_DPI_PLUGINS_DIR)/mmtp_s7comm_ext_example.so" ] \
-		&& [ -f "$(MMT_DPI_PLUGINS_DIR)/mmtp_mqtt_ext_example.so" ]; then echo 1; fi)
+	dir="$(MMT_DPI_PLUGINS_DIR)"; \
+	if [ -z "$$dir" ]; then \
+		dir="$(MMT_BASE)/plugins"; \
+	elif [ "$${dir#/}" = "$$dir" ]; then \
+		dir=; \
+	fi; \
+	if [ -n "$$dir" ]; then \
+		for so in $(ISSUE53_REQUIRED_PLUGIN_SO); do \
+			[ -f "$$dir/$$so" ] || exit 0; \
+		done; \
+		echo 1; \
+	fi)
 ifeq ($(ISSUE53_PLUGINS_PRESENT),1)
   NAMES += $(ISSUE53_TEST_NAMES)
   ISSUE53_RULE_TARGETS := $(ISSUE53_RULE_SO)
@@ -622,14 +636,14 @@ _prepare: compile_rule standalone sample_rules $(ISSUE53_RULE_TARGETS)
 	@echo "==============================="
 
 # Rules 233-239 live in rules/properties_all/ (a stock build cannot compile
-# them); this rule builds their .so only when the three plugin libraries are
-# present. Same compile_rule invocation as rules/%.so above.
+# them); this rule builds their .so only when the effective plugin directory
+# has every required library. Same compile_rule invocation as rules/%.so above.
 $(ISSUE53_RULE_SO): rules/%.so: rules/properties_all/%.xml compile_rule $(FLAVOR_DEP)
 	$(QUIET) ./$(MAIN_GEN_PLUGIN) rules/$*.so rules/properties_all/$*.xml $(if $(RULE_GCC_ARGS),"$(RULE_GCC_ARGS)")
 
 # The supplied validation suite has no Modbus exception attack capture. This
 # generated trace is test input created at build time; it is not a committed
-# pcap and the target is used only when the three plugin libraries are present.
+# pcap and the target is used only when the plugin-dependent checks are enabled.
 check/pcap/plugin.239.modbus-exception-burst.attack.pcap: check/plugin_traces/make_modbus_exception_pcap.py
 	$(QUIET) python3 check/plugin_traces/make_modbus_exception_pcap.py $@ 10
 check/expect/%.csv :
@@ -809,7 +823,7 @@ check: check-rule-deps
 check-rule-deps: _prepare
 	@CC='$(CC)' ./check/check-rule-deps.sh
 
-_csv.%: _prepare
+_csv.%: _prepare check/pcap/%.pcap
 	$(QUIET) $(RM) /tmp/mmt-security*.csv
 	$(QUIET) bash -c "$(CHECK_ENV) ./$(MAIN_STAND_ALONE) -v $(CHECK_OPT) -t check/pcap/$*.pcap -f /tmp/" || exit 1
 	$(QUIET) find /tmp/mmt-security*.csv -exec mv {} check/expect/$*.csv \;
