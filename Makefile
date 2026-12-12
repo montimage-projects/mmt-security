@@ -22,6 +22,31 @@ MMT_DPI_DIR := $(MMT_BASE)/dpi
 
 # directory where MMT-DPI was installed
 
+# Effective plugin directory scanned by libmmt_core. MMT_DPI_PLUGINS_DIR is
+# honored only when it is absolute; a relative value scans no plugin directory.
+# When it is empty or unset, plugindir in
+# $(MMT_DPI_DIR)/lib/pkgconfig/mmt-dpi.pc records the plugin directory compiled
+# into libmmt_core. PKG_CONFIG_PATH and PKG_CONFIG_SYSROOT_DIR are emptied and
+# PKG_CONFIG_LIBDIR is replaced, so neither a user-supplied nor a system
+# mmt-dpi.pc can be mistaken for this installation's. If pkg-config or the
+# metadata is unavailable, fall back to the conventional $(MMT_BASE)/plugins.
+# The directory is computed once here so the build-input signature below and
+# the conditional plugin-rule checks use exactly the same value.
+MMT_DPI_PKGCONFIG_PLUGINS_DIR := $(shell \
+	dir=$$(PKG_CONFIG_PATH= PKG_CONFIG_SYSROOT_DIR= PKG_CONFIG_LIBDIR="$(MMT_DPI_DIR)/lib/pkgconfig" pkg-config --variable=plugindir mmt-dpi 2>/dev/null); \
+	if [ -n "$$dir" ]; then printf '%s\n' "$$dir"; fi)
+ifneq ($(MMT_DPI_PLUGINS_DIR),)
+  ifneq ($(filter /%,$(MMT_DPI_PLUGINS_DIR)),)
+    MMT_DPI_EFFECTIVE_PLUGINS_DIR := $(MMT_DPI_PLUGINS_DIR)
+  else
+    MMT_DPI_EFFECTIVE_PLUGINS_DIR :=
+  endif
+else ifneq ($(MMT_DPI_PKGCONFIG_PLUGINS_DIR),)
+  MMT_DPI_EFFECTIVE_PLUGINS_DIR := $(MMT_DPI_PKGCONFIG_PLUGINS_DIR)
+else
+  MMT_DPI_EFFECTIVE_PLUGINS_DIR := $(MMT_BASE)/plugins
+endif
+
 
 #get git version abbrev; "nogit" when the tree has no git metadata that git can
 # read (a tarball, or a mount whose ownership git refuses), so a package built
@@ -154,7 +179,16 @@ FLAVOR_GOALS := $(if $(MAKECMDGOALS),$(filter-out clean clean-all clean-rules di
 # ever seen (fork #70, review M3). The cut drops md5sum's ` -` stdin tag
 # (review L7).
 DPI_SIG := $(if $(FLAVOR_GOALS),$(shell find -L '$(MMT_DPI_DIR)' -type f -print0 2>/dev/null | sort -z | xargs -0 -r md5sum 2>/dev/null | md5sum | cut -d' ' -f1))
-FLAVOR_SIG := $(strip $(DPI_SIG)|$(CC)|$(AR)|STATIC_LINK=$(STATIC_LINK)|$(filter-out -DGIT_VERSION=%,$(CFLAGS))|$(CLDFLAGS)|$(RULE_GCC_ARGS)|$(LIBS))
+# The effective plugin directory is a build input of the same kind, but it is
+# normally outside $(MMT_DPI_DIR): exposing, removing or replacing a protocol
+# plugin changes the protocol table gen_dpi_header writes, so it must invalidate
+# the same objects and generated rules as a DPI swap (fork #77 review). Hash
+# the content of the directory's top-level *.so files - the files libmmt_core
+# loads - with `find -L` so a symlinked plugin or plugin directory is followed.
+# The hash is gated exactly like DPI_SIG: goals that compile nothing do not pay
+# for it, while make, make check, make rules/<rule>.so and make gen_dpi do.
+DPI_PLUGINS_SIG := $(if $(FLAVOR_GOALS),$(shell find -L '$(MMT_DPI_EFFECTIVE_PLUGINS_DIR)' -maxdepth 1 -type f -name '*.so' -print0 2>/dev/null | sort -z | xargs -0 -r md5sum 2>/dev/null | md5sum | cut -d' ' -f1))
+FLAVOR_SIG := $(strip $(DPI_SIG)|$(DPI_PLUGINS_SIG)|$(CC)|$(AR)|STATIC_LINK=$(STATIC_LINK)|$(filter-out -DGIT_VERSION=%,$(CFLAGS))|$(CLDFLAGS)|$(RULE_GCC_ARGS)|$(LIBS))
 # -n/-t/-q come bundled as letters in the first MAKEFLAGS word
 FLAVOR_FLAGS := $(filter-out --%,$(firstword $(MAKEFLAGS)))
 ifneq ($(FLAVOR_GOALS),)
@@ -584,8 +618,12 @@ clean-all: clean
 # installed mmt-dpi, and when it is relative it scans no plugin directory. An
 # override replaces the whole plugin directory rather than extending it, so
 # the SDK's libmmt_tcpip.so must be linked or copied there beside the three
-# example plugins. In a stock mmt-dpi environment the pcaps stay in check/pcap
-# but make check skips them and still exercises the shipped rules.
+# example plugins. The content of that effective plugin directory is part of
+# the .build-flavor signature above, so exposing, removing or replacing a plugin
+# .so regenerates the DPI header and rebuilds the DPI-dependent objects and
+# generated rules in the same make - no clean is needed. In a stock mmt-dpi
+# environment the pcaps stay in check/pcap but make check skips them and still
+# exercises the shipped rules.
 ISSUE53_RULE_STEMS := 233.modbus_unauthorized_write 234.modbus_request_flood \
 	235.s7comm_write_stop 236.mqtt_wildcard_subscribe 237.mqtt_clientid_clone \
 	238.mqtt_connect_flood 239.modbus_exception_burst
@@ -601,26 +639,11 @@ ISSUE53_TEST_NAMES := plugin.233.modbus-unauth-write.attack \
 NAMES := $(filter-out $(ISSUE53_TEST_NAMES),$(sort $(patsubst check/pcap/%.pcap,%, $(wildcard check/pcap/*.pcap))))
 ISSUE53_REQUIRED_PLUGIN_SO := libmmt_tcpip.so mmtp_modbus_example.so \
 	mmtp_s7comm_ext_example.so mmtp_mqtt_ext_example.so
-# plugindir in $(MMT_DPI_DIR)/lib/pkgconfig/mmt-dpi.pc records the plugin
-# directory compiled into libmmt_core.
-# PKG_CONFIG_PATH and PKG_CONFIG_SYSROOT_DIR are emptied and
-# PKG_CONFIG_LIBDIR is replaced, so neither a user-supplied nor a system
-# mmt-dpi.pc can be mistaken for this installation's. If pkg-config or the
-# metadata is unavailable, fall back to the conventional $(MMT_BASE)/plugins.
-ISSUE53_DEFAULT_PLUGINS_DIR := $(shell \
-	dir=$$(PKG_CONFIG_PATH= PKG_CONFIG_SYSROOT_DIR= PKG_CONFIG_LIBDIR="$(MMT_DPI_DIR)/lib/pkgconfig" pkg-config --variable=plugindir mmt-dpi 2>/dev/null); \
-	if [ -n "$$dir" ]; then \
-		printf '%s\n' "$$dir"; \
-	else \
-		printf '%s\n' "$(MMT_BASE)/plugins"; \
-	fi)
+# MMT_DPI_EFFECTIVE_PLUGINS_DIR is computed once near the top of this file;
+# reusing it here keeps the rows make check runs tied to exactly the plugin
+# directory whose *.so content invalidates the build.
 ISSUE53_PLUGINS_PRESENT := $(shell \
-	dir="$(MMT_DPI_PLUGINS_DIR)"; \
-	if [ -z "$$dir" ]; then \
-		dir="$(ISSUE53_DEFAULT_PLUGINS_DIR)"; \
-	elif [ "$${dir#/}" = "$$dir" ]; then \
-		dir=; \
-	fi; \
+	dir="$(MMT_DPI_EFFECTIVE_PLUGINS_DIR)"; \
 	if [ -n "$$dir" ]; then \
 		for so in $(ISSUE53_REQUIRED_PLUGIN_SO); do \
 			[ -f "$$dir/$$so" ] || exit 0; \
@@ -828,6 +851,20 @@ check-tsan:
 check: check-flavor
 check-flavor:
 	@./check/check-flavor.sh
+
+# effective plugin directory content as a build input (fork #77 review): in a
+# scratch copy, expose the Modbus/S7comm/MQTT plugins without cleaning after a
+# stock build, then remove them again. The plugin-dependent objects must rebuild
+# in both directions, rule 233 must compile and its rows must run while the
+# plugins are present, and the rows must be skipped when they are removed.
+check: check-plugin-build-input
+ifeq ($(ISSUE53_PLUGINS_PRESENT),1)
+check-plugin-build-input:
+	@./check/check-plugin-build-input.sh '$(MMT_DPI_EFFECTIVE_PLUGINS_DIR)'
+else
+check-plugin-build-input:
+	@echo "  => SKIPPED: the Modbus, S7comm and MQTT plugin libraries are not installed; plugin build-input check skipped"
+endif
 
 # a touched rules/%.xml must rebuild its rules/%.so (and only it), a second
 # make must be a no-op, and a newer compile_rule rebuilds every rule; the
