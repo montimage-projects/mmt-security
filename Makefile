@@ -22,6 +22,31 @@ MMT_DPI_DIR := $(MMT_BASE)/dpi
 
 # directory where MMT-DPI was installed
 
+# Effective plugin directory scanned by libmmt_core. MMT_DPI_PLUGINS_DIR is
+# honored only when it is absolute; a relative value scans no plugin directory.
+# When it is empty or unset, plugindir in
+# $(MMT_DPI_DIR)/lib/pkgconfig/mmt-dpi.pc records the plugin directory compiled
+# into libmmt_core. PKG_CONFIG_PATH and PKG_CONFIG_SYSROOT_DIR are emptied and
+# PKG_CONFIG_LIBDIR is replaced, so neither a user-supplied nor a system
+# mmt-dpi.pc can be mistaken for this installation's. If pkg-config or the
+# metadata is unavailable, fall back to the conventional $(MMT_BASE)/plugins.
+# The directory is computed once here so the build-input signature below and
+# the conditional plugin-rule checks use exactly the same value.
+MMT_DPI_PKGCONFIG_PLUGINS_DIR := $(shell \
+	dir=$$(PKG_CONFIG_PATH= PKG_CONFIG_SYSROOT_DIR= PKG_CONFIG_LIBDIR="$(MMT_DPI_DIR)/lib/pkgconfig" pkg-config --variable=plugindir mmt-dpi 2>/dev/null); \
+	if [ -n "$$dir" ]; then printf '%s\n' "$$dir"; fi)
+ifneq ($(MMT_DPI_PLUGINS_DIR),)
+  ifneq ($(filter /%,$(MMT_DPI_PLUGINS_DIR)),)
+    MMT_DPI_EFFECTIVE_PLUGINS_DIR := $(MMT_DPI_PLUGINS_DIR)
+  else
+    MMT_DPI_EFFECTIVE_PLUGINS_DIR :=
+  endif
+else ifneq ($(MMT_DPI_PKGCONFIG_PLUGINS_DIR),)
+  MMT_DPI_EFFECTIVE_PLUGINS_DIR := $(MMT_DPI_PKGCONFIG_PLUGINS_DIR)
+else
+  MMT_DPI_EFFECTIVE_PLUGINS_DIR := $(MMT_BASE)/plugins
+endif
+
 
 #get git version abbrev; "nogit" when the tree has no git metadata that git can
 # read (a tarball, or a mount whose ownership git refuses), so a package built
@@ -154,7 +179,16 @@ FLAVOR_GOALS := $(if $(MAKECMDGOALS),$(filter-out clean clean-all clean-rules di
 # ever seen (fork #70, review M3). The cut drops md5sum's ` -` stdin tag
 # (review L7).
 DPI_SIG := $(if $(FLAVOR_GOALS),$(shell find -L '$(MMT_DPI_DIR)' -type f -print0 2>/dev/null | sort -z | xargs -0 -r md5sum 2>/dev/null | md5sum | cut -d' ' -f1))
-FLAVOR_SIG := $(strip $(DPI_SIG)|$(CC)|$(AR)|STATIC_LINK=$(STATIC_LINK)|$(filter-out -DGIT_VERSION=%,$(CFLAGS))|$(CLDFLAGS)|$(RULE_GCC_ARGS)|$(LIBS))
+# The effective plugin directory is a build input of the same kind, but it is
+# normally outside $(MMT_DPI_DIR): exposing, removing or replacing a protocol
+# plugin changes the protocol table gen_dpi_header writes, so it must invalidate
+# the same objects and generated rules as a DPI swap (fork #77 review). Hash
+# the content of the directory's top-level *.so files - the files libmmt_core
+# loads - with `find -L` so a symlinked plugin or plugin directory is followed.
+# The hash is gated exactly like DPI_SIG: goals that compile nothing do not pay
+# for it, while make, make check, make rules/<rule>.so and make gen_dpi do.
+DPI_PLUGINS_SIG := $(if $(FLAVOR_GOALS),$(shell find -L '$(MMT_DPI_EFFECTIVE_PLUGINS_DIR)' -maxdepth 1 -type f -name '*.so' -print0 2>/dev/null | sort -z | xargs -0 -r md5sum 2>/dev/null | md5sum | cut -d' ' -f1))
+FLAVOR_SIG := $(strip $(DPI_SIG)|$(DPI_PLUGINS_SIG)|$(CC)|$(AR)|STATIC_LINK=$(STATIC_LINK)|$(filter-out -DGIT_VERSION=%,$(CFLAGS))|$(CLDFLAGS)|$(RULE_GCC_ARGS)|$(LIBS))
 # -n/-t/-q come bundled as letters in the first MAKEFLAGS word
 FLAVOR_FLAGS := $(filter-out --%,$(firstword $(MAKEFLAGS)))
 ifneq ($(FLAVOR_GOALS),)
@@ -308,11 +342,11 @@ compile_rule: $(GEN_OBJS)
 	@echo "[COMPILE] $(MAIN_GEN_PLUGIN)"
 	$(QUIET) $(CC) -o $(MAIN_GEN_PLUGIN) $(GEN_CLDFLAGS) $^ $(LIBS) 
 	
-sec_server: $(LIB_OBJS)  $(SRCDIR)/main_sec_server.o
+sec_server: $(LIB_OBJS)  $(SRCDIR)/main_sec_server.o | --prune-issue53-rules
 	@echo "[COMPILE] $@"
 	$(QUIET) $(CC) -Wl,--export-dynamic -o $(MAIN_SEC_SERVER)  $(CFLAGS)  $(CLDFLAGS) $^ $(LIBS)
 	
-standalone:  $(MMT_DPI_DIR) $(LIB_OBJS)  $(SRCDIR)/main_sec_standalone.o $(RULE_OBJS) --refresh-plugin-engine
+standalone:  $(MMT_DPI_DIR) $(LIB_OBJS)  $(SRCDIR)/main_sec_standalone.o $(RULE_OBJS) --refresh-plugin-engine | --prune-issue53-rules
 	@echo "[COMPILE] $@"
 	$(QUIET) $(CC) -Wl,--export-dynamic -o $(MAIN_STAND_ALONE) $(CLDFLAGS) $(LIB_OBJS)  $(RULE_OBJS)  $(SRCDIR)/main_sec_standalone.o $(LIBS) -lpcap  -l:libmmt_core.so 
 
@@ -407,7 +441,7 @@ endif
 rules/%.so: rules/%.xml compile_rule $(FLAVOR_DEP)
 	$(QUIET) ./$(MAIN_GEN_PLUGIN) rules/$*.so rules/$*.xml $(if $(RULE_GCC_ARGS),"$(RULE_GCC_ARGS)")
 	
-sample_rules: $(SAMPLE_RULES)
+sample_rules: $(SAMPLE_RULES) | --prune-issue53-rules
 
 
 # create a temporal folder
@@ -569,7 +603,7 @@ clean: clean-rules
 	$(QUIET) $(RM) $(LIB_NAME).* $(MAIN_OBJS) $(LIB_OBJS) $(OUTPUT) test.* \
 			$(SRCDIR)/lib/*.gen.o $(SRCDIR)/*.gen.o \
 			$(MAIN_DPI) $(MAIN_GEN_PLUGIN) $(MAIN_PLUGIN_INFO) $(MAIN_STAND_ALONE) $(MAIN_SEC_SERVER)\
-			$(RULE_OBJS) $(TMP_DIR) $(FLAVOR_STAMP)
+			$(RULE_OBJS) $(TMP_DIR) $(FLAVOR_STAMP) check/pcap/plugin.239.modbus-exception-burst.attack.pcap
 
 clean-all: clean
 	$(QUIET) $(RM) $(MMT_DPI_HEADER) $(MMT_DPI_HEADER).new*
@@ -577,7 +611,59 @@ clean-all: clean
 ################################################################################
 # Auto test 
 ################################################################################
-NAMES := $(sort $(patsubst check/pcap/%.pcap,%, $(wildcard check/pcap/*.pcap)))
+# Rules 233-239 depend on the Modbus, S7comm and MQTT plugins. They can compile
+# only when mmt_dpi.h was generated while those plugins were visible to mmt-dpi.
+# libmmt_core scans MMT_DPI_PLUGINS_DIR only when it is absolute; when the
+# variable is empty or unset it scans the plugin directory compiled into the
+# installed mmt-dpi, and when it is relative it scans no plugin directory. An
+# override replaces the whole plugin directory rather than extending it, so
+# the SDK's libmmt_tcpip.so must be linked or copied there beside the three
+# example plugins. The content of that effective plugin directory is part of
+# the .build-flavor signature above, so exposing, removing or replacing a plugin
+# .so regenerates the DPI header and rebuilds the DPI-dependent objects and
+# generated rules in the same make - no clean is needed. In a stock mmt-dpi
+# environment the pcaps stay in check/pcap but make check skips them and still
+# exercises the shipped rules.
+ISSUE53_RULE_STEMS := 233.modbus_unauthorized_write 234.modbus_request_flood \
+	235.s7comm_write_stop 236.mqtt_wildcard_subscribe 237.mqtt_clientid_clone \
+	238.mqtt_connect_flood 239.modbus_exception_burst
+ISSUE53_RULE_SO := $(patsubst %,rules/%.so,$(ISSUE53_RULE_STEMS))
+ISSUE53_TEST_NAMES := plugin.233.modbus-unauth-write.attack \
+	plugin.233.modbus-unauth-write.benign plugin.234.modbus-flood.attack \
+	plugin.234.modbus-flood.benign plugin.235.s7comm-write-stop.attack \
+	plugin.235.s7comm-write-stop.benign plugin.236.mqtt-wildcard-subscribe.attack \
+	plugin.236.mqtt-wildcard-subscribe.benign plugin.237.mqtt-clientid-clone.attack \
+	plugin.237.mqtt-clientid-clone.benign plugin.238.mqtt-connect-flood.attack \
+	plugin.238.mqtt-connect-flood.benign plugin.239.modbus-exception-burst.attack \
+	plugin.modbus-polling.benign plugin.mqtt-benign.benign
+NAMES := $(filter-out $(ISSUE53_TEST_NAMES),$(sort $(patsubst check/pcap/%.pcap,%, $(wildcard check/pcap/*.pcap))))
+ISSUE53_REQUIRED_PLUGIN_SO := libmmt_tcpip.so mmtp_modbus_example.so \
+	mmtp_s7comm_ext_example.so mmtp_mqtt_ext_example.so
+# MMT_DPI_EFFECTIVE_PLUGINS_DIR is computed once near the top of this file;
+# reusing it here keeps the rows make check runs tied to exactly the plugin
+# directory whose *.so content invalidates the build.
+# Going back to stock cannot rebuild the seven rules - their .xml stays in
+# rules/properties_all/, never under rules/ - so their stale .so files would
+# sit in rules/ forever, where the runtime scanner loads them and copy_files
+# ships them although the regenerated header no longer knows their attribute
+# ids (fork #77 review). --prune-issue53-rules removes exactly those generated
+# files whenever a required plugin is absent; it is an order-only prerequisite
+# of the goals that build or ship rules (sample_rules, standalone, sec_server,
+# hence _prepare, all, copy_files, install, deb, rpm and the check targets), so
+# it runs before them without making them rebuild merely because it ran. While
+# the plugins are present it expands to no recipe and removes nothing.
+ISSUE53_PLUGINS_PRESENT := $(shell \
+	dir="$(MMT_DPI_EFFECTIVE_PLUGINS_DIR)"; \
+	if [ -n "$$dir" ]; then \
+		for so in $(ISSUE53_REQUIRED_PLUGIN_SO); do \
+			[ -f "$$dir/$$so" ] || exit 0; \
+		done; \
+		echo 1; \
+	fi)
+ifeq ($(ISSUE53_PLUGINS_PRESENT),1)
+  NAMES += $(ISSUE53_TEST_NAMES)
+  ISSUE53_RULE_TARGETS := $(ISSUE53_RULE_SO)
+endif
 
 ifdef VAL
   VALGRIND = valgrind --leak-check=yes
@@ -592,8 +678,32 @@ CHECK_OPT = $(shell cat check/pcap/$*.opt 2>/dev/null)
 # NAME=value pairs, separated by spaces or lines, with no '#' comment and no double quote
 # (the file is expanded inside the bash -c "..." of _check.% and _csv.%)
 CHECK_ENV = $(shell cat check/pcap/$*.env 2>/dev/null)
-_prepare: compile_rule standalone sample_rules
+_prepare: compile_rule standalone sample_rules $(ISSUE53_RULE_TARGETS)
 	@echo "==============================="
+
+# Rules 233-239 live in rules/properties_all/ (a stock build cannot compile
+# them); this rule builds their .so only when the effective plugin directory
+# has every required library. Same compile_rule invocation as rules/%.so above.
+$(ISSUE53_RULE_SO): rules/%.so: rules/properties_all/%.xml compile_rule $(FLAVOR_DEP)
+	$(QUIET) ./$(MAIN_GEN_PLUGIN) rules/$*.so rules/properties_all/$*.xml $(if $(RULE_GCC_ARGS),"$(RULE_GCC_ARGS)")
+
+# Prune the generated rules/*.so of rules 233-239 once the plugins they were
+# compiled against are gone (see the comment above ISSUE53_PLUGINS_PRESENT).
+# Order-only prerequisite only: never list it as a normal prerequisite, which
+# would rebuild its targets on every make.
+.PHONY: --prune-issue53-rules
+--prune-issue53-rules:
+ifneq ($(ISSUE53_PLUGINS_PRESENT),1)
+	$(QUIET) for so in $(ISSUE53_RULE_SO); do \
+		if [ -f "$$so" ]; then echo "[PRUNE] $$so"; $(RM) "$$so"; fi; \
+	done
+endif
+
+# The supplied validation suite has no Modbus exception attack capture. This
+# generated trace is test input created at build time; it is not a committed
+# pcap and the target is used only when the plugin-dependent checks are enabled.
+check/pcap/plugin.239.modbus-exception-burst.attack.pcap: check/plugin_traces/make_modbus_exception_pcap.py
+	$(QUIET) python3 check/plugin_traces/make_modbus_exception_pcap.py $@ 10
 check/expect/%.csv :
 	@echo "  => not found expected result: $@"
 	@exit 1
@@ -764,6 +874,20 @@ check: check-flavor
 check-flavor:
 	@./check/check-flavor.sh
 
+# effective plugin directory content as a build input (fork #77 review): in a
+# scratch copy, expose the Modbus/S7comm/MQTT plugins without cleaning after a
+# stock build, then remove them again. The plugin-dependent objects must rebuild
+# in both directions, rule 233 must compile and its rows must run while the
+# plugins are present, and the rows must be skipped when they are removed.
+check: check-plugin-build-input
+ifeq ($(ISSUE53_PLUGINS_PRESENT),1)
+check-plugin-build-input:
+	@./check/check-plugin-build-input.sh '$(MMT_DPI_EFFECTIVE_PLUGINS_DIR)'
+else
+check-plugin-build-input:
+	@echo "  => SKIPPED: the Modbus, S7comm and MQTT plugin libraries are not installed; plugin build-input check skipped"
+endif
+
 # a touched rules/%.xml must rebuild its rules/%.so (and only it), a second
 # make must be a no-op, and a newer compile_rule rebuilds every rule; the
 # STATIC_LINK rules/%.c tracks its .xml the same way (fork #70)
@@ -771,7 +895,7 @@ check: check-rule-deps
 check-rule-deps: _prepare
 	@CC='$(CC)' ./check/check-rule-deps.sh
 
-_csv.%: _prepare
+_csv.%: _prepare check/pcap/%.pcap
 	$(QUIET) $(RM) /tmp/mmt-security*.csv
 	$(QUIET) bash -c "$(CHECK_ENV) ./$(MAIN_STAND_ALONE) -v $(CHECK_OPT) -t check/pcap/$*.pcap -f /tmp/" || exit 1
 	$(QUIET) find /tmp/mmt-security*.csv -exec mv {} check/expect/$*.csv \;
