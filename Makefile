@@ -580,12 +580,12 @@ clean-all: clean
 # Rules 233-239 depend on the Modbus, S7comm and MQTT plugins. They can compile
 # only when mmt_dpi.h was generated while those plugins were visible to mmt-dpi.
 # libmmt_core scans MMT_DPI_PLUGINS_DIR only when it is absolute; when the
-# variable is empty or unset it scans $(MMT_BASE)/plugins, and when it is
-# relative it scans no plugin directory. An override replaces the whole plugin
-# directory rather than extending it, so the SDK's libmmt_tcpip.so must be
-# linked or copied there beside the three example plugins. In a stock mmt-dpi
-# environment the pcaps stay in check/pcap but make check skips them and still
-# exercises the shipped rules.
+# variable is empty or unset it scans the plugin directory compiled into the
+# installed mmt-dpi, and when it is relative it scans no plugin directory. An
+# override replaces the whole plugin directory rather than extending it, so
+# the SDK's libmmt_tcpip.so must be linked or copied there beside the three
+# example plugins. In a stock mmt-dpi environment the pcaps stay in check/pcap
+# but make check skips them and still exercises the shipped rules.
 ISSUE53_RULE_STEMS := 233.modbus_unauthorized_write 234.modbus_request_flood \
 	235.s7comm_write_stop 236.mqtt_wildcard_subscribe 237.mqtt_clientid_clone \
 	238.mqtt_connect_flood 239.modbus_exception_burst
@@ -601,10 +601,23 @@ ISSUE53_TEST_NAMES := plugin.233.modbus-unauth-write.attack \
 NAMES := $(filter-out $(ISSUE53_TEST_NAMES),$(sort $(patsubst check/pcap/%.pcap,%, $(wildcard check/pcap/*.pcap))))
 ISSUE53_REQUIRED_PLUGIN_SO := libmmt_tcpip.so mmtp_modbus_example.so \
 	mmtp_s7comm_ext_example.so mmtp_mqtt_ext_example.so
+# plugindir in $(MMT_DPI_DIR)/lib/pkgconfig/mmt-dpi.pc records the plugin
+# directory compiled into libmmt_core.
+# PKG_CONFIG_PATH and PKG_CONFIG_SYSROOT_DIR are emptied and
+# PKG_CONFIG_LIBDIR is replaced, so neither a user-supplied nor a system
+# mmt-dpi.pc can be mistaken for this installation's. If pkg-config or the
+# metadata is unavailable, fall back to the conventional $(MMT_BASE)/plugins.
+ISSUE53_DEFAULT_PLUGINS_DIR := $(shell \
+	dir=$$(PKG_CONFIG_PATH= PKG_CONFIG_SYSROOT_DIR= PKG_CONFIG_LIBDIR="$(MMT_DPI_DIR)/lib/pkgconfig" pkg-config --variable=plugindir mmt-dpi 2>/dev/null); \
+	if [ -n "$$dir" ]; then \
+		printf '%s\n' "$$dir"; \
+	else \
+		printf '%s\n' "$(MMT_BASE)/plugins"; \
+	fi)
 ISSUE53_PLUGINS_PRESENT := $(shell \
 	dir="$(MMT_DPI_PLUGINS_DIR)"; \
 	if [ -z "$$dir" ]; then \
-		dir="$(MMT_BASE)/plugins"; \
+		dir="$(ISSUE53_DEFAULT_PLUGINS_DIR)"; \
 	elif [ "$${dir#/}" = "$$dir" ]; then \
 		dir=; \
 	fi; \
