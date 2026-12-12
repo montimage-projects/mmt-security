@@ -37,16 +37,17 @@
      visible sooner; raising it suppresses them. A single exception does not match the default burst
      semantics.
 
-     Evasions and validation gap: an attacker can stay below the limit in every fixed window, use
-     enough pairs or IPv6 (the counter keys the IPv4 ip.src and ip.dst attributes), use another port,
-     tunnel the traffic, or split ADUs so the plugin cannot parse them. None of the supplied validation
-     attack or benign traces contains a decoded Modbus exception, so the positive validation for this
-     rule is an ephemeral synthetic trace of ten well-formed exception responses, generated only for
-     the test run and not committed; the rule is also required to stay silent on every supplied
-     attack and benign lab trace.
+     Evasions: an attacker can stay below the limit in every fixed window, use enough pairs or IPv6
+     (the counter keys the IPv4 ip.src and ip.dst attributes), use another port, tunnel the traffic,
+     or split ADUs so the plugin cannot parse them.
 
-     Validation inputs (supplied synthetic lab suite, SHA-256): the
-     supplied Modbus traces used for negative validation are modbus-injection benign
+     Validation inputs (synthetic lab captures, SHA-256): attack
+     f6e3c2dab36c93c67932047407b64531f92cc2212a8bcd877afcf35a158125ee has two server/client pairs
+     producing 18 exception responses each inside one second, so it alerts once per pair; benign
+     640a0754664496e86f97aeadf279923d5e092f23182a84824d26967fa67bcba8 has valid read polling and no
+     exception response. The attack capture also probes with one function-5 write, so its check row
+     expects one rule-233 alert in addition to the two rule-239 alerts. Negative validation also uses
+     modbus-injection benign
      8a0e7c0bc4545b171e04f28e8e53f50a2177507c0c3610171309d2cbdbcf3a87, modbus-unauth-write benign
      72990adcad16a19c3f5fef931179a6b30f0de10733fe37fb2ca9d58cb35cb5bd, modbus-flood benign
      03d4976cbb99a1c07fd96f8fa2675a68909d9c103d81229853c209d89ac1020d and modbus-polling benign

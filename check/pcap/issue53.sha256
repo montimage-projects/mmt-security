@@ -1,5 +1,5 @@
 # Issue 53 check captures: file, sha256.
-# The captures are synthetic test inputs; verify with sha256sum.
+# The captures are synthetic lab captures. Verify with: awk '!/^#/ && NF {print $2 "  " $1}' issue53.sha256 | sha256sum -c -
 plugin.233.modbus-unauth-write.attack.pcap 5a8fd2c3a6e239f9fdd4ac1418efda11af6540085a89a7010de9fd1da3c8902f
 plugin.233.modbus-unauth-write.benign.pcap 72990adcad16a19c3f5fef931179a6b30f0de10733fe37fb2ca9d58cb35cb5bd
 plugin.234.modbus-flood.attack.pcap 38d347a8fa78645dc3feffde94d9e10b33bc1aa01a056886bc7bba6be84b1ac5
@@ -12,8 +12,7 @@ plugin.237.mqtt-clientid-clone.attack.pcap 56911261d179d46d0f7ab46f9c33ae617b872
 plugin.237.mqtt-clientid-clone.benign.pcap 29c978034fc0505e3516d542cf9aca66bd6f45fe4350795fe87ecaa6abc214b5
 plugin.238.mqtt-connect-flood.attack.pcap 7e482f7e967df580dd28450f06a52657bad901ff9a9b72dffc720e9de894a729
 plugin.238.mqtt-connect-flood.benign.pcap fcd413ab49697d91e37efe5c269e2043ac8c88bb5e0265e27af62152623b6c74
+plugin.239.modbus-exception-burst.attack.pcap f6e3c2dab36c93c67932047407b64531f92cc2212a8bcd877afcf35a158125ee
+plugin.239.modbus-exception-burst.benign.pcap 640a0754664496e86f97aeadf279923d5e092f23182a84824d26967fa67bcba8
 plugin.modbus-polling.benign.pcap d54c1057a95df712aa78926217937c9c00a4265dcedf1525d518519cae176fdb
 plugin.mqtt-benign.benign.pcap 04050ff750aadd49f81dd6322b2b8680af83cf36c53af286667b5db01c1a2165
-# plugin.239.modbus-exception-burst.attack.pcap is generated at test time by
-# check/plugin_traces/make_modbus_exception_pcap.py because the supplied synthetic
-# validation suite contains no Modbus exception-response attack capture.

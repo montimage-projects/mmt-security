@@ -8,14 +8,15 @@
 
      Attack: An unauthorized Modbus/TCP client writes coils or registers and changes the controlled process.
      Signal: client-to-server MODBUS_EXAMPLE function 5, 6, 15 or 16 on TCP destination port 502; distinctive because polling reads do not carry these write function codes.
-     Sources: https://attack.mitre.org/techniques/T0836/; detection: none found - searched public Modbus security guidance and the supplied lab documentation
-     References: ATT&CK T0855, T0836; CVE none found
+     Sources: https://attack.mitre.org/techniques/T1692/001/; https://attack.mitre.org/techniques/T0836/; detection: none found - searched public Modbus security guidance and the supplied lab documentation
+     References: ATT&CK T1692.001, T0836; CVE none found
 
      Attack: Modbus/TCP has no authentication. A host that can reach a server on TCP port 502 can
      send Write Single Coil (function 5), Write Single Register (6), Write Multiple Coils (15) or
      Write Multiple Registers (16), changing coils or holding registers and therefore the controlled
-     process. This is ATT&CK for ICS T0855 (Unauthorized Command Message) and, when values or
-     parameters are changed, T0836 (Modify Parameter); FrostyGoop is documented as reading and
+     process. This is ATT&CK for ICS T1692.001 (Unauthorized Message: Command Message; legacy
+     T0855, Unauthorized Command Message) and, when values or parameters are changed, T0836
+     (Modify Parameter); FrostyGoop is documented as reading and
      writing registers through Modbus commands.
 
      Signal: a client-to-server Modbus write request (one of those four function codes, TCP
@@ -46,8 +47,8 @@
      their benign counterparts and the modbus-polling capture have polling reads and no writes.
 
      Sources fetched/read: Modbus Application Protocol Specification V1.1b3 (public function codes,
-     https://www.modbus.org/file/secure/modbusprotocolspecification.pdf); MITRE ATT&CK for ICS T0855,
-     T0836 (https://attack.mitre.org/techniques/T0855/, /T0836/); mmt-plugin-generator examples/modbus
+     https://www.modbus.org/file/secure/modbusprotocolspecification.pdf); MITRE ATT&CK for ICS T1692.001,
+     T0836 (https://attack.mitre.org/techniques/T1692/001/, /T0836/); mmt-plugin-generator examples/modbus
      plugin.yaml and examples/README.md; the lab attack.md/verify.json files named above.
      CVE: none found - searched MITRE CVE and the issue/lab references for a protocol-abuse CVE.
 -->

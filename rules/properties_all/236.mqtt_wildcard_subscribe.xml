@@ -26,8 +26,8 @@
      address is reported once per packet; there is deliberately no count or time threshold because one
      broad subscription is enough to start collecting the matching topics. With the empty default,
      every wildcard subscription is reported. Alerts carry ip.src, ip.dst, tcp.src_port,
-     tcp.dest_port, mqtt.client_id when the extraction context has it, mqtt.topic_filter and
-     mqtt.qos.
+     tcp.dest_port, mqtt.topic_filter and mqtt.qos. A SUBSCRIBE packet does not carry
+     mqtt.client_id, so the rule neither extracts nor reports it.
 
      Look-alikes: legitimate fleet-wide monitoring and diagnostics often subscribe to `#` or `+`;
      put those collector addresses in MMT_SEC_MQTT_WILDCARD_ALLOW. The plugin inspects only the first
