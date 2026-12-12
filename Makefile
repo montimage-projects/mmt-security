@@ -569,7 +569,7 @@ clean: clean-rules
 	$(QUIET) $(RM) $(LIB_NAME).* $(MAIN_OBJS) $(LIB_OBJS) $(OUTPUT) test.* \
 			$(SRCDIR)/lib/*.gen.o $(SRCDIR)/*.gen.o \
 			$(MAIN_DPI) $(MAIN_GEN_PLUGIN) $(MAIN_PLUGIN_INFO) $(MAIN_STAND_ALONE) $(MAIN_SEC_SERVER)\
-			$(RULE_OBJS) $(TMP_DIR) $(FLAVOR_STAMP)
+			$(RULE_OBJS) $(TMP_DIR) $(FLAVOR_STAMP) check/pcap/plugin.239.modbus-exception-burst.attack.pcap
 
 clean-all: clean
 	$(QUIET) $(RM) $(MMT_DPI_HEADER) $(MMT_DPI_HEADER).new*
@@ -577,7 +577,33 @@ clean-all: clean
 ################################################################################
 # Auto test 
 ################################################################################
-NAMES := $(sort $(patsubst check/pcap/%.pcap,%, $(wildcard check/pcap/*.pcap)))
+# Rules 233-239 depend on the Modbus, S7comm and MQTT plugins. They can compile
+# only when mmt_dpi.h was generated while those plugins were visible to mmt-dpi,
+# so their positive checks are enabled only when all three plugin libraries are
+# present in MMT_DPI_PLUGINS_DIR. In a stock mmt-dpi environment the pcaps stay
+# in check/pcap but make check skips them and still exercises the shipped rules.
+ISSUE53_RULE_STEMS := 233.modbus_unauthorized_write 234.modbus_request_flood \
+	235.s7comm_write_stop 236.mqtt_wildcard_subscribe 237.mqtt_clientid_clone \
+	238.mqtt_connect_flood 239.modbus_exception_burst
+ISSUE53_RULE_SO := $(patsubst %,rules/%.so,$(ISSUE53_RULE_STEMS))
+ISSUE53_TEST_NAMES := plugin.233.modbus-unauth-write.attack \
+	plugin.233.modbus-unauth-write.benign plugin.234.modbus-flood.attack \
+	plugin.234.modbus-flood.benign plugin.235.s7comm-write-stop.attack \
+	plugin.235.s7comm-write-stop.benign plugin.236.mqtt-wildcard-subscribe.attack \
+	plugin.236.mqtt-wildcard-subscribe.benign plugin.237.mqtt-clientid-clone.attack \
+	plugin.237.mqtt-clientid-clone.benign plugin.238.mqtt-connect-flood.attack \
+	plugin.238.mqtt-connect-flood.benign plugin.239.modbus-exception-burst.attack \
+	plugin.modbus-polling.benign plugin.mqtt-benign.benign
+NAMES := $(filter-out $(ISSUE53_TEST_NAMES),$(sort $(patsubst check/pcap/%.pcap,%, $(wildcard check/pcap/*.pcap))))
+ISSUE53_PLUGINS_PRESENT := $(shell \
+	if [ -n "$(MMT_DPI_PLUGINS_DIR)" ] \
+		&& [ -f "$(MMT_DPI_PLUGINS_DIR)/mmtp_modbus_example.so" ] \
+		&& [ -f "$(MMT_DPI_PLUGINS_DIR)/mmtp_s7comm_ext_example.so" ] \
+		&& [ -f "$(MMT_DPI_PLUGINS_DIR)/mmtp_mqtt_ext_example.so" ]; then echo 1; fi)
+ifeq ($(ISSUE53_PLUGINS_PRESENT),1)
+  NAMES += $(ISSUE53_TEST_NAMES)
+  ISSUE53_RULE_TARGETS := $(ISSUE53_RULE_SO)
+endif
 
 ifdef VAL
   VALGRIND = valgrind --leak-check=yes
@@ -592,8 +618,20 @@ CHECK_OPT = $(shell cat check/pcap/$*.opt 2>/dev/null)
 # NAME=value pairs, separated by spaces or lines, with no '#' comment and no double quote
 # (the file is expanded inside the bash -c "..." of _check.% and _csv.%)
 CHECK_ENV = $(shell cat check/pcap/$*.env 2>/dev/null)
-_prepare: compile_rule standalone sample_rules
+_prepare: compile_rule standalone sample_rules $(ISSUE53_RULE_TARGETS)
 	@echo "==============================="
+
+# Rules 233-239 live in rules/properties_all/ (a stock build cannot compile
+# them); this rule builds their .so only when the three plugin libraries are
+# present. Same compile_rule invocation as rules/%.so above.
+$(ISSUE53_RULE_SO): rules/%.so: rules/properties_all/%.xml compile_rule $(FLAVOR_DEP)
+	$(QUIET) ./$(MAIN_GEN_PLUGIN) rules/$*.so rules/properties_all/$*.xml $(if $(RULE_GCC_ARGS),"$(RULE_GCC_ARGS)")
+
+# The supplied validation suite has no Modbus exception attack capture. This
+# generated trace is test input created at build time; it is not a committed
+# pcap and the target is used only when the three plugin libraries are present.
+check/pcap/plugin.239.modbus-exception-burst.attack.pcap: check/plugin_traces/make_modbus_exception_pcap.py
+	$(QUIET) python3 check/plugin_traces/make_modbus_exception_pcap.py $@ 10
 check/expect/%.csv :
 	@echo "  => not found expected result: $@"
 	@exit 1
