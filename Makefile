@@ -149,10 +149,10 @@ FLAVOR_STAMP := .build-flavor
 # runs (the padding before the '#' comments of LIBS and CLDFLAGS, the '+='
 # joins) that would never match and would rewrite the stamp on every
 # parse.
-# CFLAGS-$(@) per-target additions and CFLAG-PLUGINS-ENGINE (the
-# STATIC_RULES_SUFFIX_LIST accumulated while the rule objects compile) are
-# not part of the signature: no CFLAGS-* variable is defined today and the
-# suffix list is derived from the same rules/*.xml set.
+# CFLAGS-$(@) per-target additions and CFLAG-PLUGINS-ENGINE are not part of
+# the signature: no CFLAGS-* variable is defined today. The rules/*.xml set
+# is part of it only under STATIC_LINK, where adding or removing a rule
+# changes the suffix list compiled into plugins_engine.o.
 # The DPI installed under $(MMT_DPI_DIR) is a build input of every object:
 # its include/ is on the compile line and the generated src/dpi/mmt_dpi.h
 # supplies the attribute ids the rules embed. An upgrade in place - a
@@ -188,7 +188,7 @@ DPI_SIG := $(if $(FLAVOR_GOALS),$(shell find -L '$(MMT_DPI_DIR)' -type f -print0
 # The hash is gated exactly like DPI_SIG: goals that compile nothing do not pay
 # for it, while make, make check, make rules/<rule>.so and make gen_dpi do.
 DPI_PLUGINS_SIG := $(if $(FLAVOR_GOALS),$(shell find -L '$(MMT_DPI_EFFECTIVE_PLUGINS_DIR)' -maxdepth 1 -type f -name '*.so' -print0 2>/dev/null | sort -z | xargs -0 -r md5sum 2>/dev/null | md5sum | cut -d' ' -f1))
-FLAVOR_SIG := $(strip $(DPI_SIG)|$(DPI_PLUGINS_SIG)|$(CC)|$(AR)|STATIC_LINK=$(STATIC_LINK)|$(filter-out -DGIT_VERSION=%,$(CFLAGS))|$(CLDFLAGS)|$(RULE_GCC_ARGS)|$(LIBS))
+FLAVOR_SIG := $(strip $(DPI_SIG)|$(DPI_PLUGINS_SIG)|$(CC)|$(AR)|STATIC_LINK=$(STATIC_LINK)|$(if $(STATIC_LINK),$(sort $(wildcard rules/*.xml)),)|$(filter-out -DGIT_VERSION=%,$(CFLAGS))|$(CLDFLAGS)|$(RULE_GCC_ARGS)|$(LIBS))
 # -n/-t/-q come bundled as letters in the first MAKEFLAGS word
 FLAVOR_FLAGS := $(filter-out --%,$(firstword $(MAKEFLAGS)))
 ifneq ($(FLAVOR_GOALS),)
@@ -223,6 +223,17 @@ SRCDIR := $(abspath ./src )
 LIB_OBJS  :=  $(patsubst %.c,%.o, $(wildcard $(SRCDIR)/lib/*.c))
 TEST_OBJS :=  $(patsubst %.c,%.o, $(wildcard $(SRCDIR)/../test/*.c))
 
+# In a STATIC_LINK build the library and standalone use a separate
+# plugins_engine object compiled with the static rule list. compile_rule,
+# rule_info and sec_server keep the normal object, as before: they do not
+# link the rule objects the static list references.
+ifdef STATIC_LINK
+  LIB_PLUGINS_ENGINE_OBJ := $(SRCDIR)/lib/plugins_engine.static.o
+else
+  LIB_PLUGINS_ENGINE_OBJ := $(SRCDIR)/lib/plugins_engine.o
+endif
+LIB_LINK_OBJS := $(patsubst $(SRCDIR)/lib/plugins_engine.o,$(LIB_PLUGINS_ENGINE_OBJ),$(LIB_OBJS))
+
 #filter out 2 files: src/main.c and src/test_probe.c
 MAIN_SRCS := $(wildcard   $(SRCDIR)/*.c)
 MAIN_SRCS := $(filter-out $(SRCDIR)/tips.c, $(MAIN_SRCS))
@@ -248,8 +259,20 @@ MAIN_SEC_SERVER = mmt_sec_server
 
 LIB_NAME = libmmt_security2
 
+# Rule prerequisites expand while the makefile is read, so RULE_OBJS must be
+# final before standalone names it. The STATIC_LINK compile rules themselves
+# are below; only the object sets are fixed here.
+RULE_XML := $(sort $(wildcard rules/*.xml))
+ifdef STATIC_LINK
+  RULE_OBJS    := $(patsubst %.xml,%.o, $(RULE_XML))
+  SAMPLE_RULES :=
+else
+  RULE_OBJS    :=
+  SAMPLE_RULES := $(patsubst %.xml,%.so, $(RULE_XML))
+endif
 
-all: $(MMT_DPI_HEADER) compile_rule rule_info sec_server lib standalone
+
+all: $(MMT_DPI_HEADER) compile_rule rule_info sec_server lib standalone --issue53-rules
 
 #this is useful when running the tools, such as, gen_dpi, compile_rule
 # but libmmt_core, ... are not found by ldd
@@ -342,26 +365,40 @@ compile_rule: $(GEN_OBJS)
 	@echo "[COMPILE] $(MAIN_GEN_PLUGIN)"
 	$(QUIET) $(CC) -o $(MAIN_GEN_PLUGIN) $(GEN_CLDFLAGS) $^ $(LIBS) 
 	
-sec_server: $(LIB_OBJS)  $(SRCDIR)/main_sec_server.o | --prune-issue53-rules
+# sec_server and standalone are the historical user-facing target names. The
+# real file targets keep their own names: without the split the aliases never
+# exist as files and relink on every make, however settled the objects are.
+sec_server: $(MAIN_SEC_SERVER)
+	@:
+
+$(MAIN_SEC_SERVER): $(LIB_OBJS)  $(SRCDIR)/main_sec_server.o | --prune-issue53-rules
 	@echo "[COMPILE] $@"
 	$(QUIET) $(CC) -Wl,--export-dynamic -o $(MAIN_SEC_SERVER)  $(CFLAGS)  $(CLDFLAGS) $^ $(LIBS)
 	
-standalone:  $(MMT_DPI_DIR) $(LIB_OBJS)  $(SRCDIR)/main_sec_standalone.o $(RULE_OBJS) --refresh-plugin-engine | --prune-issue53-rules
+standalone: $(MAIN_STAND_ALONE)
+	@:
+
+$(MAIN_STAND_ALONE): $(MMT_DPI_DIR) $(LIB_LINK_OBJS)  $(SRCDIR)/main_sec_standalone.o $(RULE_OBJS) | --prune-issue53-rules
 	@echo "[COMPILE] $@"
-	$(QUIET) $(CC) -Wl,--export-dynamic -o $(MAIN_STAND_ALONE) $(CLDFLAGS) $(LIB_OBJS)  $(RULE_OBJS)  $(SRCDIR)/main_sec_standalone.o $(LIBS) -lpcap  -l:libmmt_core.so 
+	$(QUIET) $(CC) -Wl,--export-dynamic -o $(MAIN_STAND_ALONE) $(CLDFLAGS) $(LIB_LINK_OBJS)  $(RULE_OBJS)  $(SRCDIR)/main_sec_standalone.o $(LIBS) -lpcap  -l:libmmt_core.so
 
 rule_info: $(LIB_OBJS) $(SRCDIR)/main_plugin_info.o
 	@echo "[COMPILE] $(MAIN_PLUGIN_INFO)"
 	$(QUIET) $(CC) -Wl,--export-dynamic -o $(MAIN_PLUGIN_INFO) $(CLDFLAGS) $^ $(LIBS)
 
 
-RULE_XML := $(sort $(wildcard rules/*.xml))
-
 ifdef STATIC_LINK
 #this block is for statically linking rules into libmmt_security.a
 
-#here we got a list of rule files
-RULE_OBJS := $(patsubst %.xml,%.o, $(RULE_XML))
+# plugins_engine.c preloads the same list of rules, in the same order. Compute
+# it here from RULE_XML so plugins_engine.o is compiled once with its final
+# value; the suffix transformation is the one rules/%.o applies below.
+STATIC_RULES_SUFFIX_LIST := $(shell for f in $(RULE_XML); do \
+		s=$${f#rules/}; s=$${s%.xml}; \
+		s=$$(printf '%s' "$$s" | sed 's/[^[:alnum:]]/_/g'); \
+		printf 'SUFFIX(%s) ' "$$s"; \
+	done)
+CFLAG-PLUGINS-ENGINE := -DSTATIC_RULES_SUFFIX_LIST="$(STATIC_RULES_SUFFIX_LIST)"
 
 #Generate code C of a rule; the .xml is a prerequisite for the same
 # reason as in rules/%.so below (fork #70)
@@ -378,48 +415,32 @@ rules/%.o: rules/%.c $(FLAVOR_DEP)
 	$(QUIET) $(CC) $(CFLAGS) $(CLDFLAGS) -I./src/lib -I./src/dpi -c -o $@ $< -DRULE_SUFFIX=_$(RULE_SUFFIX)
 	@#we do not need its C code any more, delete it
 	$(QUIET) $(RM) $<
-	@#remember the list of suffix of compiled rules
-	$(eval STATIC_RULES_SUFFIX_LIST += SUFFIX($(RULE_SUFFIX)))
 
-
-#update the CFLAG for plugins_engine.so
-CFLAG-PLUGINS-ENGINE +=  -DSTATIC_RULES_SUFFIX_LIST="$(STATIC_RULES_SUFFIX_LIST)"
-  
-SAMPLE_RULES :=
-else
-  SAMPLE_RULES := $(patsubst %.xml,%.so, $(RULE_XML))
-  RULE_OBJS    :=
 endif
 
-# This target is to deal with the issue when user uses 
-#   2 differrent values of INSTALL_DIR for "make" and "make install"
-# Ex: make; sudo make install INSTALL_DIR=/tmp/mmt/security
-#   - the first "make" will set in the codes MMT_SEC_PLUGINS_REPOSITORY_OPT to /opt/mmt/security/rules
-#   - while the second "make install" will install to /tmp/mmt
-# Thus we need to recompile the codes that use MMT_SEC_PLUGINS_REPOSITORY_OPT to update the new directory.
-# The following target will remove the object files of the codes, thus it will trigger to recompile them.
-# So, in the example above, the MMT_SEC_PLUGINS_REPOSITORY_OPT will be update to /tmp/mmt/security/rules.
-	
---refresh-plugin-engine:
-	$(QUIET) echo [RE-COMPILE] plugins_engine.o
-	$(QUIET) $(CC) $(CFLAGS) $(CLDFLAGS) $(CFLAG-PLUGINS-ENGINE) -c -o $(SRCDIR)/lib/plugins_engine.o $(SRCDIR)/lib/plugins_engine.c
-
+# INSTALL_DIR is part of CFLAGS, hence of .build-flavor: using a different one
+# already rebuilds plugins_engine.o and every other object. The static object
+# is separate so compiling it with the final suffix list never invalidates or
+# rewrites the plugins_engine.o used by the generator and the other tools.
+$(SRCDIR)/lib/plugins_engine.static.o: $(SRCDIR)/lib/plugins_engine.c $(FLAVOR_DEP) | $(MMT_DPI_HEADER)
+	@echo "[COMPILE] $(notdir $@)"
+	$(QUIET) $(CC) $(CFLAGS) $(CLDFLAGS) $(CFLAG-PLUGINS-ENGINE) -c -o $@ $<
 
 # RULE_OBJS is a list of .o files of rules
 #   This list is empty if we compile without STATIC_LINK option
 # The object lists must be prerequisites, otherwise -j may archive or link
 # the library before every object exists (missing-file error from ar/ld).
-$(LIB_NAME).a: $(LIB_OBJS) $(RULE_OBJS)
+$(LIB_NAME).a: $(LIB_LINK_OBJS) $(RULE_OBJS)
 	$(QUIET) echo "[ARCHIVE] $(notdir $@)"
-	$(QUIET) $(AR) $(LIB_NAME).a  $(LIB_OBJS) $(RULE_OBJS)
+	$(QUIET) $(AR) $(LIB_NAME).a  $(LIB_LINK_OBJS) $(RULE_OBJS)
 
 	@#$(QUIET) $(RM) $(RULE_OBJS) #we do not need rules/*.o anymore
 
-$(LIB_NAME).so: $(LIB_OBJS) $(RULE_OBJS)
+$(LIB_NAME).so: $(LIB_LINK_OBJS) $(RULE_OBJS)
 	@echo "[LIBRARY] $(notdir $@)"
-	$(QUIET) $(CC)  -fPIC -shared -O3 -o $(LIB_NAME).so $(CLDFLAGS) $(LIB_OBJS)  $(RULE_OBJS)
+	$(QUIET) $(CC)  -fPIC -shared -O3 -o $(LIB_NAME).so $(CLDFLAGS) $(LIB_LINK_OBJS)  $(RULE_OBJS)
 	
-lib:  $(LIB_OBJS)  $(RULE_OBJS) --refresh-plugin-engine $(LIB_NAME).a $(LIB_NAME).so
+lib:  $(LIB_LINK_OBJS)  $(RULE_OBJS) $(LIB_NAME).a $(LIB_NAME).so
 	
 uninstall:
 	$(QUIET) $(RM) $(INSTALL_DIR)
@@ -441,7 +462,7 @@ endif
 rules/%.so: rules/%.xml compile_rule $(FLAVOR_DEP)
 	$(QUIET) ./$(MAIN_GEN_PLUGIN) rules/$*.so rules/$*.xml $(if $(RULE_GCC_ARGS),"$(RULE_GCC_ARGS)")
 	
-sample_rules: $(SAMPLE_RULES) | --prune-issue53-rules
+sample_rules: $(SAMPLE_RULES) --issue53-rules | --prune-issue53-rules
 
 
 # create a temporal folder
@@ -601,7 +622,7 @@ clean-rules:
 	$(QUIET) $(RM) rules/*.so rules/*.o rules/*.c
 clean: clean-rules
 	$(QUIET) $(RM) $(LIB_NAME).* $(MAIN_OBJS) $(LIB_OBJS) $(OUTPUT) test.* \
-			$(SRCDIR)/lib/*.gen.o $(SRCDIR)/*.gen.o \
+			$(SRCDIR)/lib/*.gen.o $(SRCDIR)/*.gen.o $(SRCDIR)/lib/*.static.o \
 			$(MAIN_DPI) $(MAIN_GEN_PLUGIN) $(MAIN_PLUGIN_INFO) $(MAIN_STAND_ALONE) $(MAIN_SEC_SERVER)\
 			$(RULE_OBJS) $(TMP_DIR) $(FLAVOR_STAMP)
 
@@ -666,6 +687,14 @@ ifeq ($(ISSUE53_PLUGINS_PRESENT),1)
   ISSUE53_RULE_TARGETS := $(ISSUE53_RULE_SO)
 endif
 
+# Stock rule-building entry point of rules 233-239. all and sample_rules use
+# it, so copy_files, install, deb and rpm stage the conditional rules through
+# their existing dependencies. The aggregate is phony but has no output of its
+# own: its file prerequisites decide whether anything rebuilds.
+.PHONY: --issue53-rules
+--issue53-rules: $(ISSUE53_RULE_TARGETS) | --prune-issue53-rules
+	@:
+
 ifdef VAL
   VALGRIND = valgrind --leak-check=yes
 else
@@ -695,6 +724,7 @@ $(ISSUE53_RULE_SO): rules/%.so: rules/properties_all/%.xml compile_rule $(FLAVOR
 .PHONY: --prune-issue53-rules
 --prune-issue53-rules:
 ifneq ($(ISSUE53_PLUGINS_PRESENT),1)
+	@echo "[SKIP] rules 233-239: required MMT-DPI plugin libraries are not installed"
 	$(QUIET) for so in $(ISSUE53_RULE_SO); do \
 		if [ -f "$$so" ]; then echo "[PRUNE] $$so"; $(RM) "$$so"; fi; \
 	done
@@ -874,6 +904,14 @@ check: check-flavor
 check-flavor:
 	@./check/check-flavor.sh
 
+# stock make/install/copy_files packaging of conditional rules 233-239
+# (fork #82): in a scratch copy, first without the protocol plugins, then
+# with them when the effective plugin directory has them. Covers the skip
+# notice, installed and packaged rule counts, and repeated-make no-ops.
+check: check-issue53-stock-install
+check-issue53-stock-install:
+	@./check/check-issue53-stock-install.sh '$(MMT_DPI_EFFECTIVE_PLUGINS_DIR)'
+
 # effective plugin directory content as a build input (fork #77 review): in a
 # scratch copy, expose the Modbus/S7comm/MQTT plugins without cleaning after a
 # stock build, then remove them again. The plugin-dependent objects must rebuild
@@ -893,7 +931,7 @@ endif
 # STATIC_LINK rules/%.c tracks its .xml the same way (fork #70)
 check: check-rule-deps
 check-rule-deps: _prepare
-	@CC='$(CC)' ./check/check-rule-deps.sh
+	@CC='$(CC)' ./check/check-rule-deps.sh '$(MMT_DPI_EFFECTIVE_PLUGINS_DIR)'
 
 _csv.%: _prepare check/pcap/%.pcap
 	$(QUIET) $(RM) /tmp/mmt-security*.csv

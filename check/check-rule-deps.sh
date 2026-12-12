@@ -25,7 +25,7 @@
 # On a Makefile whose rules/%.so does not list its .xml, the touched rule
 # keeps its stale .so - the bug #70 reports - and this script fails.
 #
-# Usage: check/check-rule-deps.sh
+# Usage: check/check-rule-deps.sh <effective-plugin-dir>
 set -u
 ORIG_PWD=$PWD
 cd "$(dirname "$0")/.." || exit 1
@@ -71,13 +71,31 @@ done
 [ -f .build-flavor ] && cp -a .build-flavor "$B/"
 cd "$B" || exit 1
 
-# settle the copy: --refresh-plugin-engine always recompiles plugins_engine.o
-# when standalone or lib builds, so the checked tree can carry an object
-# newer than compile_rule; make would then relink compile_rule - and every
-# rule behind it - on the first leg's dry run and mask the .xml precision
-# this script asserts
+# settle the copy before the dry-run legs, so their output measures only the
+# dependency change each leg makes rather than artifacts inherited from the
+# checked tree
 make -j1 compile_rule sample_rules > "$TMP/settle.log" 2>&1 || {
 	cat "$TMP/settle.log"; fail "scratch settle build failed"; }
+
+# sample_rules includes conditional rules 233-239 when the effective plugin
+# directory passed by the Makefile has libmmt_tcpip and the three protocol
+# plugin libraries. Mirror the Makefile's file test here so the "every rule"
+# legs expect the same set sample_rules plans.
+PLUGIN_DIR=${1:-}
+ISSUE53_RULE_COUNT=0
+if [ -n "$PLUGIN_DIR" ]; then
+	issue53_present=1
+	for so in libmmt_tcpip.so mmtp_modbus_example.so \
+		mmtp_s7comm_ext_example.so mmtp_mqtt_ext_example.so; do
+		[ -f "$PLUGIN_DIR/$so" ] || issue53_present=0
+	done
+	[ "$issue53_present" -eq 1 ] && ISSUE53_RULE_COUNT=7
+fi
+# dep_probe.xml is added in the STATIC_LINK leg below, so count the stock
+# rules at the point of use rather than once here.
+expected_rule_count(){
+	echo $(( $(find rules -maxdepth 1 -name '*.xml' | wc -l) + ISSUE53_RULE_COUNT ))
+}
 
 # count of `compile_rule rules/...` recipe lines a dry run would run
 dry_rules(){ make -n "$@" 2>&1 | grep -c 'compile_rule rules/'; }
@@ -104,7 +122,7 @@ n=$(dry_rules sample_rules)
 # leg 4: compile_rule is a generator input of every rule
 touch compile_rule
 n=$(dry_rules sample_rules)
-total=$(find rules -maxdepth 1 -name '*.xml' | wc -l)
+total=$(expected_rule_count)
 [ "$n" -eq "$total" ] || fail "newer compile_rule rebuilds $n rules, expected all $total"
 
 # leg 5: the STATIC_LINK intermediate rules/%.c tracks its .xml as well.
@@ -174,7 +192,7 @@ make -j1 DPI_SIG=dpi-content-changed compile_rule sample_rules > "$TMP/m2.log" 2
 n=$(grep -c '^\[COMPILE\] .*\.o$' "$TMP/m2.log")
 [ "$n" -eq "$exp_objs" ] || fail "changed DPI content rebuilds $n objects, expected $exp_objs"
 n=$(find rules -maxdepth 1 -name '*.so' -newer "$TMP/m2.marker" | wc -l)
-total=$(find rules -maxdepth 1 -name '*.xml' | wc -l)
+total=$(expected_rule_count)
 [ "$n" -eq "$total" ] || fail "changed DPI content regenerates $n rules, expected all $total"
 # ...and the signature itself must observe content: hashing a copy of the
 # installed dir before and after a planted change must differ. The
