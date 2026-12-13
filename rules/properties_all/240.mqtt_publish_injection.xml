@@ -6,6 +6,11 @@
      mmt-dpi loads), and in the probe at run time. The extension keeps mmt-dpi's lower-case protocol
      name, so rules use mqtt.* case-sensitively.
 
+     Attack: A client with valid MQTT credentials injects well-formed telemetry on topics already used by a legitimate publisher.
+     Signal: two distinct IPv4 publishers send client-to-server MQTT PUBLISH messages to the same broker topic within a 2-second default window, then fast publishing stays active for a 30-second default duration; distinctive because the normal validation burst lasts 14.035 s while the attack episodes last about 604 s.
+     Sources: https://attack.mitre.org/techniques/T0859/; https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html
+     References: ATT&CK T0859; CVE none found
+
      Attack: a client with valid MQTT credentials publishes well-formed telemetry on topics already
      used by a legitimate publisher, so the broker and subscribers cannot use message syntax,
      authentication or topic names alone to reject the injected values. The public GSBP-CP dataset's
@@ -14,8 +19,7 @@
 
      MQTT-level comparison with the same dataset's S0_normal capture (no payload content used):
      the injection publisher sends 21,636 PUBLISH messages in three approximately 604 s
-     episodes: 601 to each of the same 12 meter topics in every episode, except one voltage
-     PUBLISH the dissector reports with an empty topic. The well-formed payload lengths are
+     episodes: 601 to each of the same 12 meter topics in every episode. The payload lengths are
      4, 5, 6 or 17 bytes. In normal traffic the same publisher appears once for 14.035 s,
      sends exactly 15 messages to each of the same 12 topics, uses the same four payload lengths
      (45 messages each), uses the same zero-length client identifier form, and publishes at the
