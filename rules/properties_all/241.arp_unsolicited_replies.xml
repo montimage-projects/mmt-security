@@ -1,0 +1,247 @@
+<beginning>
+<!-- Detection Rule 241: repeated unsolicited victim-directed ARP replies.
+
+     Legacy rules 4/5 alert on benign broadcast/gratuitous replies in the evaluated ICS-NAD
+     cycle because 91 of 94 replies claim 192.168.0.1 and rotate three MACs; only 3 replies
+     are unicast and none conflict. Pairwise conflict semantics are also late because sustained
+     spoofing normally repeats one victim-directed binding; the visible conflict completes on
+     restoration. In the evaluated public captures, rule 241 is the inside-window detector.
+
+     Signal: repeated victim-directed unicast ARP replies for one (claimed IPv4, victim IPv4,
+     victim MAC) tuple that have no matching ARP request. This is an anomaly consistent with
+     cache poisoning, not proof by itself.
+
+     Parameters:
+       MMT_SEC_ARP_UNSOLICITED_MIN_REPLIES, integer default 3: number of unsolicited replies
+         in one burst before one alert.
+       MMT_SEC_ARP_UNSOLICITED_WINDOW_S, seconds default 4: maximum gap between consecutive
+         unsolicited replies in a burst.
+       MMT_SEC_ARP_REQUEST_WINDOW_S, seconds default 1: maximum age of a matching request
+         that makes a reply solicited and consumes that request.
+
+     Justification from local public-capture evaluation: normal request/reply latency was at
+     most 0.193 s in the evaluated ICS-NAD/GSBP traffic; 1 s gives margin. The attack cadence
+     is roughly 1-2 s; 4 s covers it with jitter margin. Three replies produced first alerts
+     4.35-5.45 s after attack onset in the evaluated public captures. These are deployment tunables.
+
+     Bounded state: per-thread tables, 1024 slots, 8 probes, oldest-entry eviction. The request
+     table records (requested IPv4, requester IPv4, requester MAC) in the same key shape as a
+     later reply (ar_sip, ar_tip, ar_tha). One request validates at most one reply and is consumed.
+
+     Limits: redundant gateways/standby routers or capture-start/missed requests can look like
+     unsolicited repetitions; tune the parameters or use the alert as triage. Broadcast/multicast
+     replies, zero sender MACs, replies whose ARP target MAC differs from the Ethernet destination,
+     slow repetitions beyond the window, IPv6/NDP, and invisible VLAN/encapsulated traffic do not match.
+
+     Validation traces (synthetic lab pcaps, SHA-256): attack
+     241.arp_unsolicited_replies.attack.pcap
+     6dfef7dfe01fa35319ba837c34d6d2c00bb0f6481fe2c2d08dc02ec2187ecf2c
+     produces one alert at the third reply; benign
+     241.arp_unsolicited_replies.benign.pcap
+     36fca5464791db8df75c2c884f428f5cd2a519378ca1fe678d8b0238124145fc
+     produces none.
+-->
+<embedded_functions><![CDATA[
+#include <sys/time.h>
+
+#define ARP_UNSOLICITED_SLOTS 1024
+#define ARP_UNSOLICITED_PROBES 8
+#define ARP_IPV4_LEN 4
+#define ARP_MAC_LEN 6
+
+struct arp_unsolicited_key {
+	unsigned char claimed_ip[ARP_IPV4_LEN];
+	unsigned char victim_ip[ARP_IPV4_LEN];
+	unsigned char victim_mac[ARP_MAC_LEN];
+};
+
+struct arp_request_slot {
+	uint8_t used;
+	double request_time;
+	double last_seen;
+	struct arp_unsolicited_key key;
+};
+
+struct arp_reply_slot {
+	uint8_t used;
+	uint8_t alerted;
+	unsigned int count;
+	double last_time;
+	double last_seen;
+	struct arp_unsolicited_key key;
+};
+
+/* one table per thread: a security rule's packets are verified on one thread */
+static __thread struct arp_request_slot arp_request_table[ARP_UNSOLICITED_SLOTS];
+static __thread struct arp_reply_slot arp_reply_table[ARP_UNSOLICITED_SLOTS];
+static unsigned int arp_unsolicited_min_replies = 3;
+static double arp_unsolicited_window_s = 4.0;
+static double arp_request_window_s = 1.0;
+
+void on_load(){
+	const char *str = getenv("MMT_SEC_ARP_UNSOLICITED_MIN_REPLIES");
+	if( str != NULL && atoi( str ) > 0 )
+		arp_unsolicited_min_replies = (unsigned int) atoi( str );
+	str = getenv("MMT_SEC_ARP_UNSOLICITED_WINDOW_S");
+	if( str != NULL && atof( str ) > 0 )
+		arp_unsolicited_window_s = atof( str );
+	str = getenv("MMT_SEC_ARP_REQUEST_WINDOW_S");
+	if( str != NULL && atof( str ) > 0 )
+		arp_request_window_s = atof( str );
+}
+
+void on_unload(){
+}
+
+static inline double em_arp_time_seconds( const void *utime ){
+	const struct timeval *tv = (const struct timeval *) utime;
+	if( tv == NULL )
+		return 0.0;
+	return (double) tv->tv_sec + (double) tv->tv_usec / 1000000.0;
+}
+
+static inline void em_arp_set_key( struct arp_unsolicited_key *key, const char *claimed_ip, const char *victim_ip, const char *victim_mac ){
+	memcpy( key->claimed_ip, claimed_ip, ARP_IPV4_LEN );
+	memcpy( key->victim_ip, victim_ip, ARP_IPV4_LEN );
+	memcpy( key->victim_mac, victim_mac, ARP_MAC_LEN );
+}
+
+static inline int em_arp_key_equal( const struct arp_unsolicited_key *a, const struct arp_unsolicited_key *b ){
+	return memcmp( a->claimed_ip, b->claimed_ip, ARP_IPV4_LEN ) == 0
+		&& memcmp( a->victim_ip, b->victim_ip, ARP_IPV4_LEN ) == 0
+		&& memcmp( a->victim_mac, b->victim_mac, ARP_MAC_LEN ) == 0;
+}
+
+static inline uint32_t em_arp_key_hash( const struct arp_unsolicited_key *key ){
+	uint32_t h = 2166136261u;
+	size_t i;
+	for( i = 0; i < ARP_IPV4_LEN; i++ ){
+		h = (h ^ key->claimed_ip[i]) * 16777619u;
+		h = (h ^ key->victim_ip[i]) * 16777619u;
+	}
+	for( i = 0; i < ARP_MAC_LEN; i++ )
+		h = (h ^ key->victim_mac[i]) * 16777619u;
+	return h;
+}
+
+static inline void em_arp_request_upsert( const struct arp_unsolicited_key *key, double now ){
+	uint32_t h = em_arp_key_hash( key ), i;
+	struct arp_request_slot *s = NULL, *oldest = NULL;
+	for( i = 0; i < ARP_UNSOLICITED_PROBES; i++ ){
+		struct arp_request_slot *c = &arp_request_table[ (h + i) % ARP_UNSOLICITED_SLOTS ];
+		if( c->used && em_arp_key_equal( &c->key, key ) ){
+			s = c;
+			break;
+		}
+		if( oldest == NULL || !c->used || (oldest->used && c->last_seen < oldest->last_seen) )
+			oldest = c;
+	}
+	if( s == NULL ){
+		s = oldest;
+		if( s == NULL )
+			return;
+		memset( s, 0, sizeof( *s ) );
+		s->used = 1;
+		s->key = *key;
+	}
+	s->request_time = now;
+	s->last_seen = now;
+}
+
+static inline struct arp_request_slot *em_arp_request_find( const struct arp_unsolicited_key *key ){
+	uint32_t h = em_arp_key_hash( key ), i;
+	for( i = 0; i < ARP_UNSOLICITED_PROBES; i++ ){
+		struct arp_request_slot *c = &arp_request_table[ (h + i) % ARP_UNSOLICITED_SLOTS ];
+		if( c->used && em_arp_key_equal( &c->key, key ) )
+			return c;
+	}
+	return NULL;
+}
+
+static inline struct arp_reply_slot *em_arp_reply_state( const struct arp_unsolicited_key *key, double now, int *new_burst ){
+	uint32_t h = em_arp_key_hash( key ), i;
+	struct arp_reply_slot *oldest = NULL;
+	for( i = 0; i < ARP_UNSOLICITED_PROBES; i++ ){
+		struct arp_reply_slot *c = &arp_reply_table[ (h + i) % ARP_UNSOLICITED_SLOTS ];
+		if( c->used && em_arp_key_equal( &c->key, key ) ){
+			c->last_seen = now;
+			*new_burst = 0;
+			return c;
+		}
+		if( oldest == NULL || !c->used || (oldest->used && c->last_seen < oldest->last_seen) )
+			oldest = c;
+	}
+	if( oldest == NULL )
+		return NULL;
+	memset( oldest, 0, sizeof( *oldest ) );
+	oldest->used = 1;
+	oldest->key = *key;
+	oldest->last_seen = now;
+	*new_burst = 1;
+	return oldest;
+}
+
+/* Returns 1 once when one victim-directed tuple reaches the unsolicited-reply threshold. */
+static inline int em_arp_unsolicited_reply( double ar_op, const char *ar_sha, const char *ar_sip, const char *ar_tha, const char *ar_tip, const char *eth_dst, const void *utime ){
+	struct arp_unsolicited_key key;
+	double now;
+	int i, zero_mac, new_burst = 0;
+	struct arp_request_slot *req;
+	struct arp_reply_slot *state;
+
+	if( ar_op == 1.0 ){
+		if( ar_sha == NULL || ar_sip == NULL || ar_tip == NULL || utime == NULL )
+			return 0;
+		now = em_arp_time_seconds( utime );
+		em_arp_set_key( &key, ar_tip, ar_sip, ar_sha );
+		em_arp_request_upsert( &key, now );
+		return 0;
+	}
+	if( ar_op != 2.0 )
+		return 0;
+	if( ar_sha == NULL || ar_sip == NULL || ar_tha == NULL || ar_tip == NULL || eth_dst == NULL || utime == NULL )
+		return 0;
+	now = em_arp_time_seconds( utime );
+	if( (((const unsigned char *) eth_dst)[0] & 1) != 0 )
+		return 0;
+	zero_mac = 1;
+	for( i = 0; i < ARP_MAC_LEN; i++ ){
+		if( ((const unsigned char *) ar_sha)[i] != 0 ){
+			zero_mac = 0;
+			break;
+		}
+	}
+	if( zero_mac || memcmp( ar_tha, eth_dst, ARP_MAC_LEN ) != 0 )
+		return 0;
+
+	em_arp_set_key( &key, ar_sip, ar_tip, ar_tha );
+	req = em_arp_request_find( &key );
+	if( req != NULL && now - req->request_time >= 0.0 && now - req->request_time <= arp_request_window_s ){
+		req->used = 0;
+		return 0;
+	}
+
+	state = em_arp_reply_state( &key, now, &new_burst );
+	if( state == NULL )
+		return 0;
+	if( new_burst || now < state->last_time || now - state->last_time > arp_unsolicited_window_s ){
+		state->count = 1;
+		state->alerted = 0;
+	}else{
+		state->count++;
+	}
+	state->last_time = now;
+	if( state->count == arp_unsolicited_min_replies && !state->alerted ){
+		state->alerted = 1;
+		return 1;
+	}
+	return 0;
+}
+]]></embedded_functions>
+
+<property property_id="241" type_property="ATTACK"
+     description="Repeated unsolicited victim-directed ARP replies (possible ARP cache poisoning)">
+    <event description="Unsolicited victim-directed ARP reply burst"
+        boolean_expression="(((arp.ar_op == 1) || (arp.ar_op == 2)) &amp;&amp; (#em_arp_unsolicited_reply(arp.ar_op, arp.ar_sha, arp.ar_sip, arp.ar_tha, arp.ar_tip, ethernet.dst, meta.utime) == 1))"/>
+</property>
+</beginning>
