@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Stock build/install/package coverage of the conditional plugin rules
-# 233-239 (fork issue #82), run by `make check` as
+# 233-240 (fork issue #82), run by `make check` as
 # check-issue53-stock-install.
 #
 # In a scratch copy of the tree, with MMT_DPI_PLUGINS_DIR pointing at a
@@ -9,8 +9,9 @@
 #     succeed, print the one-line skip notice once, install only the stock
 #     rules, and a repeated `make` rebuilds nothing;
 #   - when the three plugins are available, exposing them without cleaning
-#     makes the next stock `make` compile rules 233-239, `make install`
-#     installs 101 rules, a repeated `make` rebuilds nothing, and the deb
+#     makes the next stock `make` compile rules 233-240, `make install`
+#     installs the stock rules plus these eight conditional rules, a repeated
+#     `make` rebuilds nothing, and the deb
 #     (and rpm when rpmbuild is available) contains the plugin rules.
 # The scratch INSTALL_DIR is private to the check; the dependency graph and
 # the staging paths under test are the stock ones.
@@ -87,18 +88,18 @@ count_rules(){ # directory
 
 count_issue53(){ # directory
 	find "$1" -maxdepth 1 -type f -name '*.so' -printf '%f\n' | \
-		grep -c -E '^(233|234|235|236|237|238|239)\.' || true
+		grep -c -E '^(233|234|235|236|237|238|239|240)\.' || true
 }
 
 # The stock rule count follows this checkout instead of hard-coding 94;
-# the conditional rules are always the seven 233-239 outputs.
+# the conditional rules are always the eight 233-240 outputs.
 STOCK_RULE_COUNT=$(find "$B/rules" -maxdepth 1 -type f -name '*.xml' | wc -l)
-ISSUE53_RULE_COUNT=7
+ISSUE53_RULE_COUNT=8
 EXPECTED_STOCK_COUNT=$STOCK_RULE_COUNT
 EXPECTED_PLUGIN_COUNT=$((STOCK_RULE_COUNT + ISSUE53_RULE_COUNT))
 
 skip_lines(){ # log-name
-	grep -c -F '[SKIP] rules 233-239: required MMT-DPI plugin libraries are not installed' \
+	grep -c -F '[SKIP] rules 233-240: required MMT-DPI plugin libraries are not installed' \
 		"$TMP/make.$1.log" || true
 }
 
@@ -173,7 +174,7 @@ else
 		if [ -n "$deb" ]; then
 			n=$(dpkg-deb -c "$deb" 2>/dev/null | grep -c -E '/rules/[^/]+\.so$' || true)
 			[ "$n" -eq "$EXPECTED_PLUGIN_COUNT" ] || fail "make deb packaged $n rules, expected $EXPECTED_PLUGIN_COUNT"
-			n=$(dpkg-deb -c "$deb" 2>/dev/null | grep -c -E '/rules/(233|234|235|236|237|238|239)\.[^/]+\.so$' || true)
+			n=$(dpkg-deb -c "$deb" 2>/dev/null | grep -c -E '/rules/(233|234|235|236|237|238|239|240)\.[^/]+\.so$' || true)
 			[ "$n" -eq "$ISSUE53_RULE_COUNT" ] || fail "make deb packaged $n conditional rules, expected $ISSUE53_RULE_COUNT"
 		fi
 	else
@@ -189,7 +190,7 @@ else
 		if [ -n "$rpmfile" ]; then
 			n=$(rpm -qlp "$rpmfile" 2>/dev/null | grep -c -E '/rules/[^/]+\.so$' || true)
 			[ "$n" -eq "$EXPECTED_PLUGIN_COUNT" ] || fail "make rpm packaged $n rules, expected $EXPECTED_PLUGIN_COUNT"
-			n=$(rpm -qlp "$rpmfile" 2>/dev/null | grep -c -E '/rules/(233|234|235|236|237|238|239)\.[^/]+\.so$' || true)
+			n=$(rpm -qlp "$rpmfile" 2>/dev/null | grep -c -E '/rules/(233|234|235|236|237|238|239|240)\.[^/]+\.so$' || true)
 			[ "$n" -eq "$ISSUE53_RULE_COUNT" ] || fail "make rpm packaged $n conditional rules, expected $ISSUE53_RULE_COUNT"
 		fi
 	else

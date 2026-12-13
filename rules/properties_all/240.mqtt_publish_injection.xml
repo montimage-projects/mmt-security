@@ -1,0 +1,201 @@
+<beginning>
+<!-- Detection Rule 240: sustained MQTT publish injection colliding with a legitimate publisher.
+     Needs the MQTT extension plugin `mqtt_ext_example` (id 974) of mmt-plugin-generator
+     (examples/mqtt_ext, https://github.com/Montimage/mmt-plugin-generator) installed in the probe's
+     MMT-DPI plugin folder when mmt-security is built (`make gen_dpi` lists the protocols that
+     mmt-dpi loads), and in the probe at run time. The extension keeps mmt-dpi's lower-case protocol
+     name, so rules use mqtt.* case-sensitively.
+
+     Attack: a client with valid MQTT credentials publishes well-formed telemetry on topics already
+     used by a legitimate publisher, so the broker and subscribers cannot use message syntax,
+     authentication or topic names alone to reject the injected values. The public GSBP-CP dataset's
+     S7_mqtt_inject scenario has this shape; the valid-credential access maps to ATT&CK
+     for ICS T0859 (Valid Accounts).
+
+     MQTT-level comparison with the same dataset's S0_normal capture (no payload content used):
+     the injection publisher sends 21,636 PUBLISH messages in three approximately 604 s
+     episodes: 601 to each of the same 12 meter topics in every episode, except one voltage
+     PUBLISH the dissector reports with an empty topic. The well-formed payload lengths are
+     4, 5, 6 or 17 bytes. In normal traffic the same publisher appears once for 14.035 s,
+     sends exactly 15 messages to each of the same 12 topics, uses the same four payload lengths
+     (45 messages each), uses the same zero-length client identifier form, and publishes at the
+     same approximately 1 Hz per-topic cadence. Topic novelty or ownership, a topic-only allowlist,
+     client identifier, payload size and short-term rate therefore do not separate the attack from
+     that normal burst. The demonstrated separation is duration: three sustained approximately
+     604 s episodes versus one 14.035 s normal burst.
+
+     Signal: two distinct IPv4 publishers send client-to-server PUBLISH messages to the same
+     broker and topic within MMT_SEC_MQTT_DUP_WINDOW_S seconds (default 2). That collision starts a
+     suspect episode. The episode stays active while either publisher publishes the same topic
+     within the window, and is reported once when it reaches MMT_SEC_MQTT_DUP_MIN_DURATION_S seconds
+     (default 30). The window is justified by the attack's visible first-message-per-frame cadence:
+     within each episode the most consistently visible injected topic has 601 messages over about
+     602 s, median interval about 1.004 s, 95th percentile about 1.007 s, 99th percentile below
+     1.05 s; 2 s covers that rate with jitter margin. The duration is a deployment parameter, not a
+     protocol constant: it is more than twice the 14.035 s normal burst and far below the attack's
+     approximately 604 s episodes. MMT_SEC_MQTT_DUP_BROKER_PORT (default 1883, MQTT's registered
+     TCP port) selects the broker direction because PUBLISH is bidirectional; set it where the
+     broker uses another port.
+
+     Rule logic: a bounded per-thread table tracks broker IPv4 address plus topic (at most the first
+     63 bytes exposed by the plugin), the last publisher and time, and the current collision's start
+     and last activity. A new publisher overlapping the last publisher starts or continues a
+     collision. Any publish to that topic inside the window keeps an already active collision alive;
+     a gap longer than the window ends it unreported. The alert is emitted once, on the first packet
+     at or after the configured duration. Alerts carry ip.src, ip.dst, tcp.src_port, tcp.dest_port,
+     mqtt.packet_type and mqtt.topic of that packet. The state table holds 1024 broker/topic entries
+     per thread and evicts the least recently seen entry among 8 probes.
+
+     Look-alikes and limits: intentionally redundant publishers, hot standby gateways or a fleet
+     migration can share a topic; when their overlap is fast and sustained past the duration this
+     rule reports it as anomalous publishing rather than proving credential theft. Tune the duration
+     or use it as a triage signal with site inventory. A single publisher, publishers on different
+     topics, a short overlap below the duration, slow publishing whose gaps exceed the window, MQTT
+     over TLS or WebSocket, IPv6, a nonstandard broker port not set in MMT_SEC_MQTT_DUP_BROKER_PORT,
+     and server-to-client republishing do not match. The plugin does not reassemble TCP and parses
+     only the first MQTT control packet whose fixed header starts at the layer offset, so later
+     control packets coalesced in one TCP segment and split packets are invisible; the rule's window
+     tolerates the coalescing present in the evaluated traffic but cannot make invisible packets
+     visible. Topics longer than 63 bytes are compared only by that truncated prefix.
+
+     Validation traces (supplied synthetic lab suite, SHA-256): attack
+     mqtt-publish-injection c6950cdd5ea8ee7337803f92b3d05384f1f6dfd5b238079a80faf75366b4f5bf
+     produces one alert after 30 s of sustained duplicate publishing; benign
+     mqtt-publish-injection f7de7e9cacfc8b261d2b5eb59a32f29b75017749ee8a60e73ed8e0b15debac9a
+     (fast single-publisher traffic plus a short overlap below the duration) and mqtt-benign
+     04050ff750aadd49f81dd6322b2b8680af83cf36c53af286667b5db01c1a2165 produce none.
+     On the public dataset captures used only for local evaluation, the same rule produced one
+     alert in each of the three published S7_mqtt_inject episodes and none on S0_normal.
+
+     Sources fetched/read: MQTT Version 3.1.1 OASIS Standard, sections 3.1 and 3.3
+     (https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html), for CONNECT and
+     PUBLISH direction and topic names; MITRE ATT&CK for ICS T0859
+     (https://attack.mitre.org/techniques/T0859/); mmt-plugin-generator examples/mqtt_ext
+     plugin.yaml and examples/README.md; the public GSBP-CP dataset documentation and capture
+     metadata (Zenodo 23198408, CC BY 4.0). CVE: none found - searched MITRE CVE and the
+     issue/dataset references for a protocol-abuse CVE.
+-->
+<embedded_functions><![CDATA[
+#include <sys/time.h>
+
+#define MQTT_DUP_SLOTS 1024
+#define MQTT_DUP_PROBES 8
+#define MQTT_DUP_TOPIC_LEN 64
+
+struct mqtt_dup_slot {
+	uint8_t  used;
+	uint8_t  alerted;
+	uint32_t broker;
+	uint32_t last_ip;
+	double   last_time;
+	double   collision_start;
+	double   collision_activity;
+	double   last_seen;
+	char     topic[MQTT_DUP_TOPIC_LEN];
+};
+
+/* one table per thread: a security rule's packets are verified on one thread */
+static __thread struct mqtt_dup_slot mqtt_dup_table[MQTT_DUP_SLOTS];
+static double   mqtt_dup_window_s = 2.0;
+static double   mqtt_dup_min_duration_s = 30.0;
+static uint16_t mqtt_dup_broker_port = 1883;
+
+void on_load(){
+	const char *str = getenv("MMT_SEC_MQTT_DUP_WINDOW_S");
+	if( str != NULL && atof( str ) > 0 )
+		mqtt_dup_window_s = atof( str );
+	str = getenv("MMT_SEC_MQTT_DUP_MIN_DURATION_S");
+	if( str != NULL && atof( str ) > 0 )
+		mqtt_dup_min_duration_s = atof( str );
+	str = getenv("MMT_SEC_MQTT_DUP_BROKER_PORT");
+	if( str != NULL && atoi( str ) > 0 && atoi( str ) <= 65535 )
+		mqtt_dup_broker_port = (uint16_t) atoi( str );
+}
+
+void on_unload(){
+}
+
+static inline double em_mqtt_dup_time_seconds( const void *utime ){
+	const struct timeval *tv = (const struct timeval *) utime;
+	if( tv == NULL )
+		return 0.0;
+	return (double) tv->tv_sec + (double) tv->tv_usec / 1000000.0;
+}
+
+static inline uint32_t em_mqtt_dup_hash( uint32_t broker, const char *topic ){
+	uint32_t h = 5381u ^ (broker * 2654435761u);
+	while( *topic != '\0' )
+		h = h * 33u + (uint8_t) *topic++;
+	return h;
+}
+
+/* Returns 1 once when a topic collision stays active for the configured duration. */
+static inline int em_mqtt_duplicate_publisher( const char *topic, const char *ip_src, const char *ip_dst, double dest_port, const void *utime ){
+	uint32_t src, broker, h, i;
+	double now;
+	int was_active, overlap, active, ret = 0;
+	struct mqtt_dup_slot *s = NULL, *oldest = NULL;
+
+	if( topic == NULL || topic[0] == '\0' || ip_src == NULL || ip_dst == NULL || utime == NULL )
+		return 0;
+	if( (uint16_t) dest_port != mqtt_dup_broker_port )
+		return 0;
+	memcpy( &src, ip_src, sizeof( src ) );
+	memcpy( &broker, ip_dst, sizeof( broker ) );
+	now = em_mqtt_dup_time_seconds( utime );
+	h = em_mqtt_dup_hash( broker, topic );
+
+	for( i = 0; i < MQTT_DUP_PROBES; i++ ){
+		struct mqtt_dup_slot *c = &mqtt_dup_table[ (h + i) % MQTT_DUP_SLOTS ];
+		if( c->used && c->broker == broker && strcmp( c->topic, topic ) == 0 ){
+			s = c;
+			break;
+		}
+		if( oldest == NULL || !c->used || (oldest->used && c->last_seen < oldest->last_seen) )
+			oldest = c;
+	}
+	if( s == NULL ){
+		s = oldest;
+		if( s == NULL )
+			return 0;
+		memset( s, 0, sizeof( *s ) );
+		s->used = 1;
+		s->broker = broker;
+		snprintf( s->topic, sizeof( s->topic ), "%s", topic );
+		memcpy( &s->last_ip, ip_src, sizeof( s->last_ip ) );
+		s->last_time = now;
+		s->last_seen = now;
+		return 0;
+	}
+
+	s->last_seen = now;
+	was_active = (s->collision_start != 0.0 && now - s->collision_activity <= mqtt_dup_window_s);
+	overlap = (s->last_ip != src && now - s->last_time <= mqtt_dup_window_s);
+	if( overlap ){
+		if( !was_active ){
+			s->collision_start = now;
+			s->alerted = 0;
+		}
+		s->collision_activity = now;
+	}else if( was_active ){
+		s->collision_activity = now;
+	}
+	active = (s->collision_start != 0.0 && now - s->collision_activity <= mqtt_dup_window_s);
+	if( active && !s->alerted && now - s->collision_start >= mqtt_dup_min_duration_s ){
+		s->alerted = 1;
+		ret = 1;
+	}
+	if( !active )
+		s->collision_start = 0.0;
+	memcpy( &s->last_ip, ip_src, sizeof( s->last_ip ) );
+	s->last_time = now;
+	return ret;
+}
+]]></embedded_functions>
+
+<property property_id="240" type_property="ATTACK"
+     description="MQTT publish injection: a second IPv4 publisher collides on a broker topic and fast publishing is sustained for MMT_SEC_MQTT_DUP_MIN_DURATION_S (default 30) seconds">
+    <event description="Sustained MQTT publishing collision on one topic"
+        boolean_expression="((mqtt.packet_type == 3) &amp;&amp; ((mqtt.topic != '') &amp;&amp; ((ip.src != ip.dst) &amp;&amp; ((tcp.src_port &gt; 0) &amp;&amp; ((tcp.dest_port &gt; 0) &amp;&amp; (#em_mqtt_duplicate_publisher(mqtt.topic, ip.src, ip.dst, tcp.dest_port, meta.utime) == 1))))))"/>
+</property>
+</beginning>

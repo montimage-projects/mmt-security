@@ -12,7 +12,7 @@
 #     must be part of `make check` and pass;
 #   - remove the three plugins without cleaning: the next make must regenerate
 #     the stock header, rebuild compile_rule and every shipped rule, remove
-#     every generated rules/*.so of rules 233-239 (their .xml lives in
+#     every generated rules/*.so of rules 233-240 (their .xml lives in
 #     rules/properties_all/, so nothing else deletes them), and the plugin
 #     rows must be absent from `make check` again.
 # On a Makefile whose build signature does not observe the effective plugin
@@ -182,7 +182,7 @@ names=$(make_var NAMES)
 for row in "${rows[@]}"; do
 	row_listed "$row" "$names" && fail "removed plugins: $row is still part of make check"
 done
-# rules 233-239 cannot be rebuilt on stock - their .xml is under
+# rules 233-240 cannot be rebuilt on stock - their .xml is under
 # rules/properties_all/ - so the build must delete their generated .so:
 # left behind they would still be loaded from rules/ and shipped by
 # copy_files against a header that no longer knows their attribute ids.

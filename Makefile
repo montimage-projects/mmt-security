@@ -632,7 +632,7 @@ clean-all: clean
 ################################################################################
 # Auto test 
 ################################################################################
-# Rules 233-239 depend on the Modbus, S7comm and MQTT plugins. They can compile
+# Rules 233-240 depend on the Modbus, S7comm and MQTT plugins. They can compile
 # only when mmt_dpi.h was generated while those plugins were visible to mmt-dpi.
 # libmmt_core scans MMT_DPI_PLUGINS_DIR only when it is absolute; when the
 # variable is empty or unset it scans the plugin directory compiled into the
@@ -647,7 +647,8 @@ clean-all: clean
 # exercises the shipped rules.
 ISSUE53_RULE_STEMS := 233.modbus_unauthorized_write 234.modbus_request_flood \
 	235.s7comm_write_stop 236.mqtt_wildcard_subscribe 237.mqtt_clientid_clone \
-	238.mqtt_connect_flood 239.modbus_exception_burst
+	238.mqtt_connect_flood 239.modbus_exception_burst \
+	240.mqtt_publish_injection
 ISSUE53_RULE_SO := $(patsubst %,rules/%.so,$(ISSUE53_RULE_STEMS))
 ISSUE53_TEST_NAMES := plugin.233.modbus-unauth-write.attack \
 	plugin.233.modbus-unauth-write.benign \
@@ -658,6 +659,8 @@ ISSUE53_TEST_NAMES := plugin.233.modbus-unauth-write.attack \
 	plugin.237.mqtt-clientid-clone.benign plugin.238.mqtt-connect-flood.attack \
 	plugin.238.mqtt-connect-flood.benign plugin.239.modbus-exception-burst.attack \
 	plugin.239.modbus-exception-burst.benign \
+	plugin.240.mqtt-publish-injection.attack \
+	plugin.240.mqtt-publish-injection.benign \
 	plugin.modbus-polling.benign plugin.mqtt-benign.benign
 NAMES := $(filter-out $(ISSUE53_TEST_NAMES),$(sort $(patsubst check/pcap/%.pcap,%, $(wildcard check/pcap/*.pcap))))
 ISSUE53_REQUIRED_PLUGIN_SO := libmmt_tcpip.so mmtp_modbus_example.so \
@@ -665,7 +668,7 @@ ISSUE53_REQUIRED_PLUGIN_SO := libmmt_tcpip.so mmtp_modbus_example.so \
 # MMT_DPI_EFFECTIVE_PLUGINS_DIR is computed once near the top of this file;
 # reusing it here keeps the rows make check runs tied to exactly the plugin
 # directory whose *.so content invalidates the build.
-# Going back to stock cannot rebuild the seven rules - their .xml stays in
+# Going back to stock cannot rebuild the eight rules - their .xml stays in
 # rules/properties_all/, never under rules/ - so their stale .so files would
 # sit in rules/ forever, where the runtime scanner loads them and copy_files
 # ships them although the regenerated header no longer knows their attribute
@@ -688,7 +691,7 @@ ifeq ($(ISSUE53_PLUGINS_PRESENT),1)
   ISSUE53_RULE_TARGETS := $(ISSUE53_RULE_SO)
 endif
 
-# Stock rule-building entry point of rules 233-239. all and sample_rules use
+# Stock rule-building entry point of rules 233-240. all and sample_rules use
 # it, so copy_files, install, deb and rpm stage the conditional rules through
 # their existing dependencies. The aggregate is phony but has no output of its
 # own: its file prerequisites decide whether anything rebuilds.
@@ -712,20 +715,20 @@ CHECK_ENV = $(shell cat check/pcap/$*.env 2>/dev/null)
 _prepare: compile_rule standalone sample_rules $(ISSUE53_RULE_TARGETS)
 	@echo "==============================="
 
-# Rules 233-239 live in rules/properties_all/ (a stock build cannot compile
+# Rules 233-240 live in rules/properties_all/ (a stock build cannot compile
 # them); this rule builds their .so only when the effective plugin directory
 # has every required library. Same compile_rule invocation as rules/%.so above.
 $(ISSUE53_RULE_SO): rules/%.so: rules/properties_all/%.xml compile_rule $(FLAVOR_DEP)
 	$(QUIET) ./$(MAIN_GEN_PLUGIN) rules/$*.so rules/properties_all/$*.xml $(if $(RULE_GCC_ARGS),"$(RULE_GCC_ARGS)")
 
-# Prune the generated rules/*.so of rules 233-239 once the plugins they were
+# Prune the generated rules/*.so of rules 233-240 once the plugins they were
 # compiled against are gone (see the comment above ISSUE53_PLUGINS_PRESENT).
 # Order-only prerequisite only: never list it as a normal prerequisite, which
 # would rebuild its targets on every make.
 .PHONY: --prune-issue53-rules
 --prune-issue53-rules:
 ifneq ($(ISSUE53_PLUGINS_PRESENT),1)
-	@echo "[SKIP] rules 233-239: required MMT-DPI plugin libraries are not installed"
+	@echo "[SKIP] rules 233-240: required MMT-DPI plugin libraries are not installed"
 	$(QUIET) for so in $(ISSUE53_RULE_SO); do \
 		if [ -f "$$so" ]; then echo "[PRUNE] $$so"; $(RM) "$$so"; fi; \
 	done
@@ -753,12 +756,12 @@ _check.%: _print.% check/expect/%.csv check/pcap/%.pcap
 	$(QUIET) cat /tmp/mmt-security-expect-rule-id.csv
 #get only verdicts of the rules listed in the expected file (exact rule-id match, e.g. ^(4|5|56),)
 # an empty expected file keeps every alert, i.e. the test expects no alert at all
-# a positive plugin row instead matches every plugin rule 233-239: the same diff
+# a positive plugin row instead matches every plugin rule 233-240: the same diff
 # then proves the expected rule fired the expected number of times and no other
 # plugin rule alerted; other rows keep their exact expected ids
 # grep exits 1 when nothing matches (no alert of these rules): not an error
 	$(QUIET) bash -c 'ids=$$(grep -v "^$$" /tmp/mmt-security-expect-rule-id.csv | paste -sd "|"); \
-		case "$*" in plugin.*) [ -z "$$ids" ] || ids="233|234|235|236|237|238|239" ;; esac; \
+		case "$*" in plugin.*) [ -z "$$ids" ] || ids="233|234|235|236|237|238|239|240" ;; esac; \
 		if [ -z "$$ids" ]; then cp /tmp/mmt-security-res.csv /tmp/mmt-security-result.csv; \
 		else grep -E "^($$ids)," /tmp/mmt-security-res.csv > /tmp/mmt-security-result.csv; [ $$? -le 1 ]; fi'
 	$(QUIET) wc -l /tmp/mmt-security-expect.csv
@@ -905,7 +908,7 @@ check: check-flavor
 check-flavor:
 	@./check/check-flavor.sh
 
-# stock make/install/copy_files packaging of conditional rules 233-239
+# stock make/install/copy_files packaging of conditional rules 233-240
 # (fork #82): in a scratch copy, first without the protocol plugins, then
 # with them when the effective plugin directory has them. Covers the skip
 # notice, installed and packaged rule counts, and repeated-make no-ops.
