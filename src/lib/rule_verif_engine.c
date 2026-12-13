@@ -1139,6 +1139,7 @@ rule_engine_t* rule_engine_init( const rule_info_t *rule_info, size_t max_instan
 	_engine->last_msg_counter_timeout = 0;
 	_engine->last_msg_timestamp_timeout    = 0;
 	_engine->dead_nodes                   = NULL;
+	memset( _engine->alert_aggregation, 0, sizeof( _engine->alert_aggregation ));
 
 	if( fsm_is_verifying_single_packet( _engine->fsm_bootstrap) ){
 		_engine->processing_packets = _process_single_packet;
@@ -1214,6 +1215,13 @@ void rule_engine_free( rule_engine_t *_engine ){
 
 	if( _engine->valid_execution_trace != NULL )
 		mmt_array_free( _engine->valid_execution_trace, (void *)free_message_t );
+
+	for( i=0; i<VERDICT_UNKNOWN; i++ ){
+		if( _engine->alert_aggregation[ i ].trace != NULL )
+			mmt_array_free( _engine->alert_aggregation[ i ].trace, (void *)free_message_t );
+		if( _engine->alert_aggregation[ i ].callback_description != NULL )
+			mmt_mem_free( _engine->alert_aggregation[ i ].callback_description );
+	}
 
 	mmt_mem_free( _engine );
 }

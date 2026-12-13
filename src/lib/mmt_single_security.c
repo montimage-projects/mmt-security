@@ -10,6 +10,8 @@
 #include <sys/syscall.h>
 #include <pthread.h>
 #include <math.h>
+#include <stdio.h>
+#include <time.h>
 
 #include "base.h"
 #include "mmt_lib.h"
@@ -27,6 +29,8 @@
 //events_count and events_hash of rule_engine_t
 #include "rule_verif_engine_internal.h"
 #include "mmt_security.h"
+
+static inline void _flush_aggregated_alerts( mmt_single_sec_handler_t *handler );
 
 
 /**
@@ -111,6 +115,8 @@ size_t mmt_single_sec_unregister( mmt_single_sec_handler_t *handler ){
 	size_t i, alerts_count = 0;
 	__check_null( handler, 0);
 
+	_flush_aggregated_alerts( handler );
+
 	for( i=0; i<handler->rules_count; i++ ){
 		if( handler->alerts_count[ i ] == 0 )
 			continue;
@@ -141,6 +147,148 @@ size_t mmt_single_sec_unregister( mmt_single_sec_handler_t *handler ){
 size_t mmt_single_sec_get_processed_messages( const mmt_single_sec_handler_t *handler ){
 	return handler->messages_count;
 }
+
+/* Aggregation metadata of the alert whose callback is currently running on
+ * this thread. Consumers that need it explicitly can read it through
+ * mmt_sec_get_current_alert_aggregation(). The values are thread-local because
+ * security workers run in parallel. */
+static __thread_scope uint64_t mmt_sec_current_alert_suppressed_count = 0;
+static __thread_scope uint32_t mmt_sec_current_alert_window_ms = 0;
+
+/** Public API: aggregation metadata of the alert whose callback is running here. */
+void mmt_sec_get_current_alert_aggregation( uint64_t *suppressed_count, uint32_t *window_ms ){
+	*suppressed_count = mmt_sec_current_alert_suppressed_count;
+	*window_ms        = mmt_sec_current_alert_window_ms;
+}
+
+static inline void _free_aggregation_trace( rule_alert_aggregation_state_t *state ){
+	if( state->trace != NULL )
+		mmt_array_free( state->trace, (void *)free_message_t );
+	state->trace = NULL;
+}
+
+/**
+ * Decide whether a verdict's user callback is aggregated away.
+ * The first verdict of a rule/verdict type is never delayed. A verdict after
+ * the end of the window is emitted and carries the number of verdicts
+ * suppressed since the previous emitted one. A suppressed verdict retains its
+ * execution trace so a pending tail can be flushed when the handler closes.
+ */
+static inline bool _aggregate_alert( rule_engine_t *engine, enum verdict_type verdict,
+		uint64_t timestamp, uint64_t counter, const mmt_array_t *trace,
+		uint64_t *suppressed_count, uint32_t *window_ms ){
+	uint64_t window_us;
+	rule_alert_aggregation_state_t *state;
+
+	*suppressed_count = 0;
+	*window_ms = mmt_sec_get_config( MMT_SEC__CONFIG__OUTPUT__AGGREGATE_WINDOW_MS );
+	if( *window_ms == 0 || verdict >= VERDICT_UNKNOWN )
+		return false;
+
+	window_us = (uint64_t) *window_ms * CLOCKS_PER_SEC / 1000;
+	state = &engine->alert_aggregation[ verdict ];
+
+	if( !state->active || timestamp < state->window_start || timestamp - state->window_start >= window_us ){
+		*suppressed_count = state->suppressed_count;
+		state->active          = true;
+		state->window_start    = timestamp;
+		state->suppressed_count = 0;
+		state->last_timestamp  = timestamp;
+		state->last_counter    = counter;
+		_free_aggregation_trace( state );
+		return false;
+	}
+
+	state->suppressed_count ++;
+	state->last_timestamp = timestamp;
+	state->last_counter   = counter;
+	_free_aggregation_trace( state );
+	state->trace = mmt_array_clone( trace, mmt_mem_atomic_retain );
+	return true;
+}
+
+/** Call the consumer callback, adding the aggregation count when there is one. */
+static inline void _emit_user_callback( mmt_single_sec_handler_t *handler,
+		const rule_info_t *rule, enum verdict_type verdict,
+		uint64_t timestamp, uint64_t counter, const mmt_array_t *trace,
+		rule_alert_aggregation_state_t *aggregation_state,
+		uint64_t suppressed_count, uint32_t window_ms ){
+	const rule_info_t *callback_rule = rule;
+	uint64_t previous_suppressed_count = mmt_sec_current_alert_suppressed_count;
+	uint32_t previous_window_ms        = mmt_sec_current_alert_window_ms;
+
+	if( handler->callback == NULL )
+		return;
+
+	if( suppressed_count > 0 ){
+		const char *rule_description = rule->description == NULL ? "" : rule->description;
+		const char *format = "%s [mmt-sec aggregation: %"PRIu64" suppressed since previous emitted alert; window %u ms]";
+		/* UINT64_MAX and UINT32_MAX give the longest decimal representation the
+		 * format can need. The buffer is allocated once per rule/verdict state and
+		 * lives until the engine is freed, instead of ending with this function. */
+		size_t description_size = snprintf( NULL, 0, format,
+				rule_description, UINT64_MAX, UINT32_MAX ) + 1;
+
+		if( aggregation_state->callback_description == NULL ){
+			aggregation_state->callback_description = mmt_mem_alloc( description_size );
+			aggregation_state->callback_rule        = *rule;
+		}
+		snprintf( aggregation_state->callback_description, description_size, format,
+				rule_description, suppressed_count, window_ms );
+		aggregation_state->callback_rule.description = aggregation_state->callback_description;
+		callback_rule = &aggregation_state->callback_rule;
+	}
+
+	mmt_sec_current_alert_suppressed_count = suppressed_count;
+	mmt_sec_current_alert_window_ms        = window_ms;
+	handler->callback( callback_rule, verdict, timestamp, counter, trace,
+			handler->user_data_for_callback );
+	mmt_sec_current_alert_suppressed_count = previous_suppressed_count;
+	mmt_sec_current_alert_window_ms        = previous_window_ms;
+}
+
+/** Emit the pending suppression count of one aggregation state, if there is one. */
+static inline void _flush_aggregated_alert_state( mmt_single_sec_handler_t *handler,
+		const rule_info_t *rule, enum verdict_type verdict,
+		rule_alert_aggregation_state_t *state, uint32_t window_ms ){
+	if( !state->active || state->suppressed_count == 0 )
+		return;
+	if( state->trace != NULL )
+		/* The flush is the retained occurrence itself: it is emitted now,
+		 * not suppressed. The count is thus the number of *other* occurrences
+		 * suppressed since the previous emitted alert. This makes emitted
+		 * alerts + their suppressed counts equal the number of verdicts in
+		 * the aggregation scope. */
+		_emit_user_callback( handler, rule, verdict,
+				state->last_timestamp, state->last_counter, state->trace,
+				state, state->suppressed_count - 1, window_ms );
+	_free_aggregation_trace( state );
+	state->suppressed_count = 0;
+	state->active = false;
+}
+
+/** Emit the pending suppression count of one rule before its engine is freed. */
+static inline void _flush_aggregated_alerts_of_engine( mmt_single_sec_handler_t *handler,
+		const rule_info_t *rule, rule_engine_t *engine ){
+	enum verdict_type verdict;
+	uint32_t window_ms = mmt_sec_get_config( MMT_SEC__CONFIG__OUTPUT__AGGREGATE_WINDOW_MS );
+
+	if( window_ms == 0 )
+		return;
+
+	for( verdict=VERDICT_DETECTED; verdict<VERDICT_UNKNOWN; verdict++ )
+		_flush_aggregated_alert_state( handler, rule, verdict,
+				&engine->alert_aggregation[ verdict ], window_ms );
+}
+
+/** Emit the pending suppression count of each rule before its engine is freed. */
+static inline void _flush_aggregated_alerts( mmt_single_sec_handler_t *handler ){
+	size_t i;
+
+	for( i=0; i<handler->rules_count; i++ )
+		_flush_aggregated_alerts_of_engine( handler, handler->rules_array[i], handler->engines[i] );
+}
+
 /**
  * Public API (used by mmt_sec_smp)
  */
@@ -153,6 +301,8 @@ void mmt_single_sec_process( mmt_single_sec_handler_t *handler, message_t *msg )
 	size_t i, j;
 	int verdict;
 	const mmt_array_t *execution_trace;
+	uint64_t suppressed_count;
+	uint32_t aggregation_window_ms;
 
 	BEGIN_LOCK_IF_ADD_OR_RM_RULES_RUNTIME( &handler->spin_lock_to_add_or_rm_rules )
 
@@ -194,16 +344,15 @@ void mmt_single_sec_process( mmt_single_sec_handler_t *handler, message_t *msg )
 						msg->counter,
 						execution_trace );
 
-			//call user-callback function
-			if( handler->callback != NULL ){
-				handler->callback(
-					handler->rules_array[i],
-					verdict,
-					msg->timestamp,
-					msg->counter,
-					execution_trace,
-					handler->user_data_for_callback );
-			}
+			//call user-callback function, unless this verdict is aggregated
+			if( handler->callback != NULL
+					&& !_aggregate_alert( handler->engines[i], verdict,
+							msg->timestamp, msg->counter, execution_trace,
+							&suppressed_count, &aggregation_window_ms ))
+				_emit_user_callback( handler, handler->rules_array[i], verdict,
+						msg->timestamp, msg->counter, execution_trace,
+						&handler->engines[i]->alert_aggregation[ verdict ],
+						suppressed_count, aggregation_window_ms );
 
 			//if we need to ignore the messages in a flow that has been detected an alert
 			if( handler->flow_ids_to_ignore != NULL
@@ -275,6 +424,7 @@ static inline void _swap_rule( mmt_single_sec_handler_t *handler, int i, int j )
 static inline void _free_rule( mmt_single_sec_handler_t *handler, size_t i ){
 	if( handler->verbose )
 		printf(" - rule %"PRIu32" generated %zu verdicts\n", handler->rules_array[i]->id, handler->alerts_count[ i ] );
+	_flush_aggregated_alerts_of_engine( handler, handler->rules_array[i], handler->engines[i] );
 	rule_engine_free( handler->engines[i] );
 	handler->engines[i] = NULL;
 }

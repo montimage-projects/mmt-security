@@ -3,8 +3,8 @@
  *
  * Definition of rule_engine_t, private to the engine.
  *
- * Only the engine's own translation units include this header. The code
- * that compile_rule generates must not (it includes rule_verif_engine.h,
+ * Only mmt-security implementation translation units include this header.
+ * The code that compile_rule generates must not (it includes rule_verif_engine.h,
  * where rule_engine_t is opaque): a rule .so that read a field of this
  * struct would make its layout part of the plugin ABI. A generated guard
  * reads #msg_values through mmt_sec_rule_engine_get_msg_values() instead
@@ -15,10 +15,31 @@
 #define SRC_LIB_RULE_VERIF_ENGINE_INTERNAL_H_
 
 #include "rule_verif_engine.h"
+#include "mmt_security.h"
 
 struct _fsm_tran_index_struct;
 struct _fsm_event_index_struct;
 struct _fsm_timeout_heap_struct;
+
+/**
+ * Pending alert aggregation of one verdict type. The execution trace of the
+ * last suppressed verdict is retained so that unregister can flush the exact
+ * tail count even when another verdict of the rule overwrote the engine's
+ * current valid trace.
+ */
+typedef struct rule_alert_aggregation_state_struct{
+	uint64_t window_start;
+	uint64_t suppressed_count;
+	uint64_t last_timestamp;
+	uint64_t last_counter;
+	mmt_array_t *trace;
+	/* Stable storage for the rule description carrying an aggregation count.
+	 * The callback object and description live until the engine is freed; they
+	 * are reused by the next aggregated emission of the same rule/verdict. */
+	rule_info_t callback_rule;
+	char *callback_description;
+	bool active;
+} rule_alert_aggregation_state_t;
 
 typedef struct rule_engine_struct{
 	const rule_info_t *rule_info;
@@ -91,6 +112,9 @@ typedef struct rule_engine_struct{
 	 */
 	const void **msg_values;
 	uint16_t    *msg_values_idx;
+
+	/** one opt-in alert aggregation state for each verdict that can be emitted */
+	rule_alert_aggregation_state_t alert_aggregation[ VERDICT_UNKNOWN ];
 } rule_engine_t __aligned;
 
 #endif /* SRC_LIB_RULE_VERIF_ENGINE_INTERNAL_H_ */
