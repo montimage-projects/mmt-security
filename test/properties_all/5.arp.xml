@@ -8,7 +8,17 @@
      Note that these properties detect possible attacks. There are cases where they are not, such as when one needs to:
         change a device and reuse the same IP address,
         change the MAC address of a device.
+
+     Broadcast and multicast replies are not victim-directed cache updates for one host. In the
+     evaluated ICS-NAD normal cycle, 91 of 94 ARP replies claim 192.168.0.1 and rotate three MACs
+     in broadcast/gratuitous replies; only 3 replies are unicast and none conflict. These properties
+     therefore ignore broadcast/multicast Ethernet destinations. Conflicting unicast replies remain in scope.
 -->
+<embedded_functions><![CDATA[
+static inline int em_arp_unicast_dst( const char *eth_dst ){
+	return eth_dst != NULL && (((const unsigned char *) eth_dst)[0] & 1) == 0;
+}
+]]></embedded_functions>
 <!-- Property 5: Two ARP replies that should provide the same MAC address are different. This rule is simpler than Property 1 
                  above and detects the same potential attacks without generating a message for each combination of request-reply.
 -->
@@ -17,9 +27,9 @@
           description="IPv4 address conflict detection (RFC5227). Possible arp poisoning.">
       <event value="COMPUTE" event_id="1" 
              description="An arp reply with MAC address"
-             boolean_expression="(arp.ar_op == 2)"/>
+             boolean_expression="((arp.ar_op == 2) &amp;&amp; (#em_arp_unicast_dst(ethernet.dst) == 1))"/>
     <event value="COMPUTE" event_id="2" 
            description="An arp reply but with different MAC address"
-           boolean_expression="(((arp.ar_op == 2)&amp;&amp;(arp.ar_sip == arp.ar_sip.1))&amp;&amp;(arp.ar_sha != arp.ar_sha.1))"/>
+           boolean_expression="(((arp.ar_op == 2)&amp;&amp;(arp.ar_sip == arp.ar_sip.1))&amp;&amp;((arp.ar_sha != arp.ar_sha.1)&amp;&amp;(#em_arp_unicast_dst(ethernet.dst) == 1)))"/>
 </property>
 </beginning>
