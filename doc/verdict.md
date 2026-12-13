@@ -60,6 +60,8 @@ When the value is positive, aggregation is applied independently for each rule, 
 - when the security handler closes, a pending tail is flushed once. That flush uses the timestamp, packet counter and execution trace of the last suppressed verdict; because the flush represents that verdict, its count is the number of *other* occurrences suppressed since the previous emitted alert. Emitted alerts plus their suppressed counts therefore account for every verdict in the aggregation scope exactly once;
 - output is therefore bounded to one alert per window for each rule, verdict type and worker, plus at most one shutdown flush.
 
+The bounded-output guarantee assumes non-decreasing message timestamps inside each worker, the normal ordering of packets read from one capture. Out-of-order input still accounts for every verdict exactly once, but a timestamp before the active window starts a new window and can increase the number of emissions. Set `output.aggregate_window_ms` before packets reach a security handler. Runtime reconfiguration is outside the aggregation contract; close the handler, which flushes pending state, before changing the value and creating a new handler.
+
 The count is represented twice. For compatibility with existing callback consumers, including the STIX formatter of the current mmt-probe, the alert description gains `[mmt-sec aggregation: N suppressed since previous emitted alert; window W ms]`. Structured output can add the same values explicitly with `mmt_convert_execution_trace_to_json_string_with_aggregation(trace, rule, suppressed, window_ms)`; `mmt_sec_print_verdict` does so after reading them through `mmt_sec_get_current_alert_aggregation()`. Its top-level JSON object then contains:
 
 ```json
