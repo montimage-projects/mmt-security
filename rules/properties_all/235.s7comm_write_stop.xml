@@ -21,6 +21,14 @@
      identified by TCP destination port 102. Responses, whose destination is the client's ephemeral
      port, do not match.
 
+     Scope limit: this rule does not cover manipulation of values carried by cyclic userdata PBC
+     BSEND/BRECV (ROSCTR 7, function group 6, subfunction 1). That traffic is not a Write Var Job
+     and has no S7ANY item, area, DB number or address. As of mmt-plugin-generator 0bb1710,
+     s7comm_ext exposes no BSEND/BRECV R_ID, userdata bytes or userdata digest, so a rule cannot
+     distinguish a manipulated value from the same unmodified userdata without dropping to the raw
+     TCP payload. Those missing plugin fields are tracked as Montimage/mmt-plugin-generator#191;
+     this rule deliberately does not use tcp.p_payload as a workaround.
+
      Rule logic: MMT_SEC_S7COMM_CONTROL_ALLOW is a comma-separated list of IPv4 addresses allowed to
      issue these control commands (empty by default). A request from any other address is reported.
      With the empty default every such request is reported: these are not polling operations and even
