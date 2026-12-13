@@ -77,7 +77,7 @@ cd "$B" || exit 1
 make -j1 compile_rule sample_rules > "$TMP/settle.log" 2>&1 || {
 	cat "$TMP/settle.log"; fail "scratch settle build failed"; }
 
-# sample_rules includes conditional rules 233-239 when the effective plugin
+# sample_rules includes conditional rules 233-240 when the effective plugin
 # directory passed by the Makefile has libmmt_tcpip and the three protocol
 # plugin libraries. Mirror the Makefile's file test here so the "every rule"
 # legs expect the same set sample_rules plans.
@@ -89,7 +89,7 @@ if [ -n "$PLUGIN_DIR" ]; then
 		mmtp_s7comm_ext_example.so mmtp_mqtt_ext_example.so; do
 		[ -f "$PLUGIN_DIR/$so" ] || issue53_present=0
 	done
-	[ "$issue53_present" -eq 1 ] && ISSUE53_RULE_COUNT=7
+	[ "$issue53_present" -eq 1 ] && ISSUE53_RULE_COUNT=8
 fi
 # dep_probe.xml is added in the STATIC_LINK leg below, so count the stock
 # rules at the point of use rather than once here.
