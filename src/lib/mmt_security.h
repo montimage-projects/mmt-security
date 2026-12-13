@@ -156,6 +156,21 @@ void mmt_sec_print_verdict( const rule_info_t *rule,		//id of rule
 
 const char* mmt_convert_execution_trace_to_json_string( const mmt_array_t *trace, const rule_info_t *rule );
 
+/**
+ * Serialize an execution trace and add top-level alert aggregation metadata.
+ * This explicit form does not depend on the callback currently running.
+ */
+const char* mmt_convert_execution_trace_to_json_string_with_aggregation(
+		const mmt_array_t *trace, const rule_info_t *rule,
+		uint64_t suppressed_count, uint32_t window_ms );
+
+/**
+ * Aggregation metadata of the alert whose callback is currently running on
+ * this thread. Both outputs are zero outside such a callback and for the
+ * first alert of an aggregation window.
+ */
+void mmt_sec_get_current_alert_aggregation( uint64_t *suppressed_count, uint32_t *window_ms );
+
 
 /**
  * Print information of the rules existing.

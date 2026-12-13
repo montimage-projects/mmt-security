@@ -57,8 +57,9 @@ run_case() {
 off_csv=$(run_case 0)
 on_csv=$(run_case 1000)
 neg_csv=$(run_case -1)
+bad_csv=$(run_case 1000junk)
 
-OFF_CSV=$off_csv ON_CSV=$on_csv NEG_CSV=$neg_csv python3 - <<'PY'
+OFF_CSV=$off_csv ON_CSV=$on_csv NEG_CSV=$neg_csv BAD_CSV=$bad_csv python3 - <<'PY'
 import os
 import re
 import sys
@@ -90,11 +91,14 @@ def event_time(row):
 off = rows66(os.environ["OFF_CSV"])
 on = rows66(os.environ["ON_CSV"])
 neg = rows66(os.environ["NEG_CSV"])
+bad = rows66(os.environ["BAD_CSV"])
 errors = []
 if len(off) != 6:
     errors.append(f"off: expected 6 rule-66 alerts, got {len(off)}")
 if [row[4:] for row in neg] != [row[4:] for row in off]:
     errors.append("negative window: output differs from the disabled default")
+if [row[4:] for row in bad] != [row[4:] for row in off]:
+    errors.append("malformed window: output differs from the disabled default")
 if any("mmt-sec aggregation" in row[7] or "alert_aggregation" in trace_text(row) for row in off):
     errors.append("off: aggregation metadata is present")
 if len(on) != 3:
@@ -134,5 +138,5 @@ print("  => alert aggregation off/on behavior OK")
 PY
 rc=$?
 
-rm -rf "$(dirname "$off_csv")" "$(dirname "$on_csv")" "$(dirname "$neg_csv")"
+rm -rf "$(dirname "$off_csv")" "$(dirname "$on_csv")" "$(dirname "$neg_csv")" "$(dirname "$bad_csv")"
 exit $rc

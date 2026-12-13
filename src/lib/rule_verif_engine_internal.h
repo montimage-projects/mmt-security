@@ -33,6 +33,11 @@ typedef struct rule_alert_aggregation_state_struct{
 	uint64_t last_timestamp;
 	uint64_t last_counter;
 	mmt_array_t *trace;
+	/* Stable storage for the rule description carrying an aggregation count.
+	 * The callback object and description live until the engine is freed; they
+	 * are reused by the next aggregated emission of the same rule/verdict. */
+	rule_info_t callback_rule;
+	char *callback_description;
 	bool active;
 } rule_alert_aggregation_state_t;
 

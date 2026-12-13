@@ -10,6 +10,7 @@
 #include <execinfo.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <arpa/inet.h>
 #include "mmt_security.h"
 #include "mmt_lib.h"
@@ -30,10 +31,6 @@
 
 #include "../dpi/mmt_dpi.h"
 #include "mmt_bit.h"
-
-/* Set by mmt_single_security.c around the callback of an aggregated alert. */
-extern __thread_scope uint64_t mmt_sec_current_alert_suppressed_count;
-extern __thread_scope uint32_t mmt_sec_current_alert_window_ms;
 
 //maximal number of rules we support
 // this value can be freely changed.
@@ -703,27 +700,6 @@ static const char* _convert_execution_trace_to_json_string( const mmt_array_t *t
 		*(str_ptr ++) = '}';
 	}
 
-	if( mmt_sec_current_alert_suppressed_count > 0 ){
-		int aggregation_size = snprintf( NULL, 0,
-				"\"alert_aggregation\":{\"suppressed\":%"PRIu64",\"window_ms\":%u}",
-				mmt_sec_current_alert_suppressed_count,
-				mmt_sec_current_alert_window_ms );
-
-		remaining_len = sizeof(buffer) - (str_ptr - buffer);
-		//comma, closing brace and terminating NUL must remain after the metadata
-		if( likely( remaining_len >= (size_t) aggregation_size + 3 )){
-			if( str_ptr > buffer + 1 )
-				*(str_ptr ++) = ',';
-			remaining_len = sizeof(buffer) - (str_ptr - buffer);
-			snprintf( str_ptr, remaining_len,
-					"\"alert_aggregation\":{\"suppressed\":%"PRIu64",\"window_ms\":%u}",
-					mmt_sec_current_alert_suppressed_count,
-					mmt_sec_current_alert_window_ms );
-			str_ptr += aggregation_size;
-		}else
-			mmt_warn("Buffer size is not enough to contain the alert aggregation metadata");
-	}
-
 	remaining_len = sizeof(buffer) - (str_ptr - buffer);
 	if( likely( remaining_len >= 2 ) ){
 		*(str_ptr++) = '}'; //end of all
@@ -736,6 +712,42 @@ static const char* _convert_execution_trace_to_json_string( const mmt_array_t *t
 
 const char* mmt_convert_execution_trace_to_json_string( const mmt_array_t *trace, const rule_info_t *rule ){
 	return _convert_execution_trace_to_json_string( trace, rule );
+}
+
+const char* mmt_convert_execution_trace_to_json_string_with_aggregation(
+		const mmt_array_t *trace, const rule_info_t *rule,
+		uint64_t suppressed_count, uint32_t window_ms ){
+	const char *trace_string = _convert_execution_trace_to_json_string( trace, rule );
+	char *json;
+	size_t len, suffix_len, comma_len, insert_len, close_pos;
+
+	if( trace_string == NULL || suppressed_count == 0 )
+		return trace_string;
+
+	len = strlen( trace_string );
+	if( len < 2 || trace_string[ len - 1 ] != '}' )
+		return trace_string;
+
+	suffix_len = snprintf( NULL, 0,
+			"\"alert_aggregation\":{\"suppressed\":%"PRIu64",\"window_ms\":%u}",
+			suppressed_count, window_ms );
+	comma_len = len > 2 ? 1 : 0;
+	insert_len = comma_len + suffix_len;
+	close_pos  = len - 1;
+
+	if( len + insert_len > MAX_STR_SIZE ){
+		mmt_warn("Buffer size is not enough to contain the alert aggregation metadata");
+		return trace_string;
+	}
+
+	json = (char *) trace_string;
+	memmove( json + close_pos + insert_len, json + close_pos, 2 );
+	snprintf( json + close_pos, insert_len + 1,
+			"%s\"alert_aggregation\":{\"suppressed\":%"PRIu64",\"window_ms\":%u}",
+			comma_len ? "," : "", suppressed_count, window_ms );
+	json[ close_pos + insert_len ]     = '}';
+	json[ close_pos + insert_len + 1 ] = '\0';
+	return trace_string;
 }
 
 /**
@@ -758,9 +770,14 @@ void mmt_sec_print_verdict(
 {
 	int len;
 	char message[ MAX_MSG_SIZE + 1 ];
-	const char *description = "";
-	const char *string = _convert_execution_trace_to_json_string( trace, rule );
+	uint64_t suppressed_count = 0;
+	uint32_t aggregation_window_ms = 0;
+	const char *string;
 //	static uint32_t alert_index = 0;
+
+	mmt_sec_get_current_alert_aggregation( &suppressed_count, &aggregation_window_ms );
+	string = mmt_convert_execution_trace_to_json_string_with_aggregation( trace, rule,
+			suppressed_count, aggregation_window_ms );
 
 	len = snprintf( message, MAX_MSG_SIZE, "10,0,\"\",%ld,%"PRIu32",\"%s\",\"%s\",\"%s\",%s",
 			time( NULL ),
@@ -770,7 +787,10 @@ void mmt_sec_print_verdict(
 			rule->description,
 			string );
 
-	message[ len ] = '\0';
+	if( len >= 0 && len < (int) sizeof( message ) )
+		message[ len ] = '\0';
+	else
+		message[ sizeof( message ) - 1 ] = '\0';
 	verdict_printer_send( message );
 }
 

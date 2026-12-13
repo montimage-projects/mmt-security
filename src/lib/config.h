@@ -36,12 +36,6 @@ enum config_att{
 	 */
 	MMT_SEC__CONFIG__OUTPUT__INORGE_DESCRIPTION,
 
-	/**
-	 * Length in milliseconds of the alert aggregation window.
-	 * Repeated verdicts of one rule and verdict type inside the window are
-	 * aggregated by the callback dispatcher. Zero disables aggregation.
-	 */
-	MMT_SEC__CONFIG__OUTPUT__AGGREGATE_WINDOW_MS,
 
 	/**
 	 * Memory pool
@@ -60,6 +54,13 @@ enum config_att{
 	 * This parameter set the maximum elements of a pool.
 	 */
 	MMT_SEC__CONFIG__MEMPOOL__MAX_ELEMENTS_PER_POOL,
+
+	/**
+	 * Length in milliseconds of the alert aggregation window.
+	 * Repeated verdicts of one rule and verdict type inside the window are
+	 * aggregated by the callback dispatcher. Zero disables aggregation.
+	 */
+	MMT_SEC__CONFIG__OUTPUT__AGGREGATE_WINDOW_MS,
 };
 
 bool mmt_sec_load_default_config();

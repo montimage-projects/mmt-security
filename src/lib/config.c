@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <errno.h>
 
 #include "config.h"
 #include "mmt_lib.h"
@@ -93,10 +94,17 @@ static int _check_then_set_value( int index, const char *line ){
 		//jump over spaces
 		_trim( line );
 
-		val = atol( line );
-		if( index == MMT_SEC__CONFIG__OUTPUT__AGGREGATE_WINDOW_MS
-				&& ( val < 0 || (unsigned long) val > UINT32_MAX ))
-			return -1;
+		if( index == MMT_SEC__CONFIG__OUTPUT__AGGREGATE_WINDOW_MS ){
+			char *end;
+			errno = 0;
+			val = strtol( line, &end, 10 );
+			while( *end == ' ' || *end == '\t' || *end == '\r' || *end == '\n' )
+				end ++;
+			if( end == line || *end != '\0' || errno == ERANGE
+					|| val < 0 || (unsigned long) val > UINT32_MAX )
+				return -1;
+		}else
+			val = atol( line );
 
 		old_val = mmt_sec_get_config( index );
 		if( val == old_val )

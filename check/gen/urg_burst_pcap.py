@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate the alert-aggregation check capture.
 
-Usage: python3 check/gen/urg_burst_pcap.py OUTPUT_DIR   (needs scapy)
+Usage: python3 check/gen/urg_burst_pcap.py OUTPUT_PCAP   (needs scapy)
 
 The output is deterministic. check/aggregation/66.urg_burst.pcap contains six
 minimal Ethernet + IPv4 + TCP packets with the URG flag set, from distinct

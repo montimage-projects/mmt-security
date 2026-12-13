@@ -1216,9 +1216,12 @@ void rule_engine_free( rule_engine_t *_engine ){
 	if( _engine->valid_execution_trace != NULL )
 		mmt_array_free( _engine->valid_execution_trace, (void *)free_message_t );
 
-	for( i=0; i<VERDICT_UNKNOWN; i++ )
+	for( i=0; i<VERDICT_UNKNOWN; i++ ){
 		if( _engine->alert_aggregation[ i ].trace != NULL )
 			mmt_array_free( _engine->alert_aggregation[ i ].trace, (void *)free_message_t );
+		if( _engine->alert_aggregation[ i ].callback_description != NULL )
+			mmt_mem_free( _engine->alert_aggregation[ i ].callback_description );
+	}
 
 	mmt_mem_free( _engine );
 }
