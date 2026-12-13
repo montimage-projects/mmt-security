@@ -19,6 +19,7 @@ static const char *name[] = {
 	[MMT_SEC__CONFIG__SECURITY__MAX_INSTANCES]       = "security.max_instances",
 	[MMT_SEC__CONFIG__SECURITY__SMP__RING_SIZE]      = "security.smp.ring_size",
 	[MMT_SEC__CONFIG__OUTPUT__INORGE_DESCRIPTION]    = "output.inorge_description",
+	[MMT_SEC__CONFIG__OUTPUT__AGGREGATE_WINDOW_MS]   = "output.aggregate_window_ms",
 	[MMT_SEC__CONFIG__MEMPOOL__MAX_BYTES]            = "mempool.max_bytes",
 	[MMT_SEC__CONFIG__MEMPOOL__MAX_ELEMENTS_PER_POOL]= "mempool.max_elements_per_pool"
 };
@@ -29,6 +30,7 @@ static uint32_t config[] = {
 	[MMT_SEC__CONFIG__SECURITY__MAX_INSTANCES]       = 100000,
 	[MMT_SEC__CONFIG__SECURITY__SMP__RING_SIZE]      = 1000,
 	[MMT_SEC__CONFIG__OUTPUT__INORGE_DESCRIPTION]    = 20,
+	[MMT_SEC__CONFIG__OUTPUT__AGGREGATE_WINDOW_MS]   = 0,
 	[MMT_SEC__CONFIG__MEMPOOL__MAX_BYTES]            = 2*1000*1000*1000, //2GB per thread
 	[MMT_SEC__CONFIG__MEMPOOL__MAX_ELEMENTS_PER_POOL]= 1000
 };
@@ -92,6 +94,10 @@ static int _check_then_set_value( int index, const char *line ){
 		_trim( line );
 
 		val = atol( line );
+		if( index == MMT_SEC__CONFIG__OUTPUT__AGGREGATE_WINDOW_MS
+				&& ( val < 0 || (unsigned long) val > UINT32_MAX ))
+			return -1;
+
 		old_val = mmt_sec_get_config( index );
 		if( val == old_val )
 			return 0;

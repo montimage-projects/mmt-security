@@ -37,6 +37,13 @@ enum config_att{
 	MMT_SEC__CONFIG__OUTPUT__INORGE_DESCRIPTION,
 
 	/**
+	 * Length in milliseconds of the alert aggregation window.
+	 * Repeated verdicts of one rule and verdict type inside the window are
+	 * aggregated by the callback dispatcher. Zero disables aggregation.
+	 */
+	MMT_SEC__CONFIG__OUTPUT__AGGREGATE_WINDOW_MS,
+
+	/**
 	 * Memory pool
 	 * When mmt-sec frees a block of memory, it will not call #free immediately.
 	 * It will be stored by a memory pool (if the pool is not full).

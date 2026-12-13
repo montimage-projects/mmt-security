@@ -31,6 +31,10 @@
 #include "../dpi/mmt_dpi.h"
 #include "mmt_bit.h"
 
+/* Set by mmt_single_security.c around the callback of an aggregated alert. */
+extern __thread_scope uint64_t mmt_sec_current_alert_suppressed_count;
+extern __thread_scope uint32_t mmt_sec_current_alert_window_ms;
+
 //maximal number of rules we support
 // this value can be freely changed.
 // it is used to reserve a static memory segment
@@ -697,6 +701,27 @@ static const char* _convert_execution_trace_to_json_string( const mmt_array_t *t
 		//end attributes, end event_
 		*(str_ptr ++) = ']';
 		*(str_ptr ++) = '}';
+	}
+
+	if( mmt_sec_current_alert_suppressed_count > 0 ){
+		int aggregation_size = snprintf( NULL, 0,
+				"\"alert_aggregation\":{\"suppressed\":%"PRIu64",\"window_ms\":%u}",
+				mmt_sec_current_alert_suppressed_count,
+				mmt_sec_current_alert_window_ms );
+
+		remaining_len = sizeof(buffer) - (str_ptr - buffer);
+		//comma, closing brace and terminating NUL must remain after the metadata
+		if( likely( remaining_len >= (size_t) aggregation_size + 3 )){
+			if( str_ptr > buffer + 1 )
+				*(str_ptr ++) = ',';
+			remaining_len = sizeof(buffer) - (str_ptr - buffer);
+			snprintf( str_ptr, remaining_len,
+					"\"alert_aggregation\":{\"suppressed\":%"PRIu64",\"window_ms\":%u}",
+					mmt_sec_current_alert_suppressed_count,
+					mmt_sec_current_alert_window_ms );
+			str_ptr += aggregation_size;
+		}else
+			mmt_warn("Buffer size is not enough to contain the alert aggregation metadata");
 	}
 
 	remaining_len = sizeof(buffer) - (str_ptr - buffer);

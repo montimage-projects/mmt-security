@@ -179,6 +179,10 @@ What `-R` costs:
 - **`input.max_message_size`.** The reassembled stream of a flow is copied into the message of each of its packets, after all the other attributes. Once it no longer fits in the room left in the message, it is skipped for that packet, and so for the rest of the flow: a rule on the stream only sees a flow until its stream reaches about `input.max_message_size` bytes. The other attributes of the packet are not affected. `mmt_sec_standalone` warns once, at the first skipped stream, and prints the number of skipped streams at the end. `input.max_message_size` is 32824 bytes in the shipped `mmt-security.conf` (3000 when no `mmt-security.conf` is found). Raising it lets rules see longer streams, but every message is allocated with that size, so it costs that much memory for each message waiting in the rule threads' buffers (`security.smp.ring_size`).
 In mmt-probe, the same is done by `enable-ip-defragmentation = true` and `enable-tcp-reassembly = true`.
 
+### Alert aggregation
+
+A high-rate attack can otherwise make a rule emit almost one alert per packet. `output.aggregate_window_ms` in `mmt-security.conf` optionally aggregates repeated callbacks of one rule and verdict type within a time window. It is `0` (off) by default, preserving the historical one-callback-per-verdict behavior exactly. When enabled, the first alert is immediate and unchanged, later alerts carry the number of suppressed occurrences, a pending count is flushed when the handler closes, and output is bounded to one alert per window per rule, verdict type and security worker. The exact semantics, compatibility representation and probe/STIX boundary are documented in [doc/verdict.md](doc/verdict.md#alert-aggregation).
+
 ## mmt_sec_server
 
 This application receives meta-data, calling `messages`, from mmt-probe via internet or Unix sockets and then analyse them.

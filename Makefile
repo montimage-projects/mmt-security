@@ -823,6 +823,12 @@ check: check-syn-flood-rules
 check-syn-flood-rules: _prepare
 	@./check/check-syn-flood-rules.sh ./$(MAIN_STAND_ALONE)
 
+# opt-in alert aggregation: exact off behavior, first-alert preservation,
+# counts in window-boundary and shutdown-flush alerts
+check: check-alert-aggregation
+check-alert-aggregation: _prepare
+	@./check/alert_aggregation.sh ./$(MAIN_STAND_ALONE)
+
 # NOT/THEN timeout verdict path of the rule verification engine (fork #31)
 check: check-timeout
 check-timeout: _prepare
