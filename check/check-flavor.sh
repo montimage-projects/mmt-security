@@ -12,11 +12,10 @@
 # On a Makefile with no flavor stamp the second build links the previous
 # flavor's objects, and this script fails.
 #
-# After each leg a second `make` of the same flavor must be the pre-stamp
-# no-op of a0f63108: only the --refresh-plugin-engine recompile and the
-# relinks it triggers - and .build-flavor must not be rewritten. A stamp
-# rewritten on every parse (a signature that never matches) shows up here
-# as a full rebuild and a newer stamp.
+# After each leg a second `make` of the same flavor must run no build action
+# at all, and .build-flavor must not be rewritten. A stamp rewritten on every
+# parse (a signature that never matches) shows up here as a full rebuild and
+# a newer stamp.
 #
 # A sanitizer leg is skipped, not failed, on a platform whose toolchain
 # cannot compile and link the sanitizer's probe (e.g. gcc without libtsan
@@ -104,17 +103,12 @@ probe_san(){ # flag probe-name
 	gcc "$1" "$TMP/probe.$2.c" -o "$TMP/probe.$2" > "$TMP/probe.$2.log" 2>&1
 }
 
-# a second `make` of the same flavor must be the no-op of a0f63108: nothing
-# compiles and .build-flavor keeps its content and mtime. The only action
-# lines allowed are the --refresh-plugin-engine recompile and the relinks
-# it races (at most 7, measured at a0f63108; under -j that target runs
-# parallel to the downstream relinks, so the no-op emits 3-7 lines; the
-# sanitizer legs cap at 6 because compile_rule is linked from the separate
-# *.gen.o objects that the refresh never touches). A stamp rewritten on
-# every parse (a signature that never matches) shows up here as a full
-# rebuild and a newer stamp.
-noop_leg(){ # leg-name max-action-lines make-args...
-	local name=$1 max=$2; shift 2
+# a second `make` of the same flavor must be a strict no-op: nothing compiles,
+# archives or relinks, and .build-flavor keeps its content and mtime. A stamp
+# rewritten on every parse (a signature that never matches) shows up here as a
+# full rebuild and a newer stamp.
+noop_leg(){ # leg-name make-args...
+	local name=$1 max=0; shift
 	local stamp="$B/.build-flavor" before after n objn ok=0
 	before=$(stat -c %y "$stamp" 2>/dev/null; sha256sum "$stamp" 2>/dev/null)
 	( cd "$B" && make -j"$JOBS" "$@" lib _prepare sec_server rule_info ) > "$TMP/make.$name.noop.log" 2>&1 || {
@@ -127,18 +121,18 @@ noop_leg(){ # leg-name max-action-lines make-args...
 		fail "$name: second same-flavor make recompiled $objn objects or rules"; }
 	n=$(grep -cE '^\[(COMPILE|ARCHIVE|LIBRARY|RE-COMPILE)\]' "$TMP/make.$name.noop.log")
 	[ "$n" -le "$max" ] || { ok=1; \
-		fail "$name: second same-flavor make ran $n build actions, expected at most the a0f63108 no-op set ($max)"; }
+		fail "$name: second same-flavor make ran $n build actions, expected no build action ($max)"; }
 	return $ok
 }
 
 build plain
 check_tree none plain || true
-noop_leg plain 7 || true
+noop_leg plain || true
 
 if probe_san -fsanitize=thread tsan; then
 	build tsan TSAN=1
 	check_tree '__tsan_' tsan || true
-	noop_leg tsan 6 TSAN=1 || true
+	noop_leg tsan TSAN=1 || true
 else
 	echo "  => SKIPPED: no working TSan toolchain:"
 	head -3 "$TMP/probe.tsan.log"
@@ -147,7 +141,7 @@ fi
 if probe_san -fsanitize=address asan; then
 	build asan ASAN=1
 	check_tree '__asan_' asan || true
-	noop_leg asan 6 ASAN=1 || true
+	noop_leg asan ASAN=1 || true
 else
 	echo "  => SKIPPED: no working ASan toolchain:"
 	head -3 "$TMP/probe.asan.log"
