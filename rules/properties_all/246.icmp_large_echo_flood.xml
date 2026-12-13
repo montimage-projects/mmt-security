@@ -1,0 +1,160 @@
+<beginning>
+<!-- Detection Rule 246: large ICMP echo-request flood.
+
+     Signal: large IPv4 ICMP echo requests arrive at one destination at flood cadence. The size test
+     uses the IPv4 total length. Large echo requests are not invalid by themselves; the rule therefore
+     requires both size and rate. Randomizing the source does not evade it because the state is keyed
+     by the victim destination.
+
+     Parameters:
+       MMT_SEC_ICMP_LARGE_MIN_BYTES, integer default 1024, range 576-65535: minimum IPv4 total length.
+         576 bytes is the reassembly-free datagram size every IPv4 host must accept (RFC 791); the
+         default is well above the ordinary Linux/macOS echo request of 84 bytes and Windows echo
+         request of 60 bytes, and below the 1228-byte requests of the evaluated attack.
+       MMT_SEC_ICMP_LARGE_FLOOD_COUNT, integer default 5, range 1-1000000: large echo requests in
+         one window before one alert.
+       MMT_SEC_ICMP_LARGE_WINDOW_MS, integer default 1000, range 100-60000: fixed window length.
+
+     Justification from local public-capture evaluation: the attack sent 2401 echo requests of IPv4
+     total length 1228 to one victim, exactly 10 in each one-second cadence (maximum 10/s; 100/10 s),
+     while the two normal control captures contained no large echo requests. Five per second is half
+     the measured attack cadence and far above ordinary manual ping use. Tune the parameters where
+     large monitoring probes are expected.
+
+     Bounded state: one shared table of 1024 destination slots, 8 probes, oldest-entry eviction,
+     protected by a mutex. Each destination reports at most once per fixed window. Echo replies,
+     fragmented packets (an oversize reassembled datagram is rule 51's signal), IPv6 ICMP and slower
+     large probes do not match.
+-->
+<embedded_functions><![CDATA[
+#include <errno.h>
+#include <pthread.h>
+#include <sys/time.h>
+
+#define ICMP_LARGE_SLOTS 1024
+#define ICMP_LARGE_PROBES 8
+#define ICMP_LARGE_IPV4_LEN 4
+
+struct icmp_large_slot {
+	uint8_t used;
+	uint8_t alerted;
+	unsigned int count;
+	uint64_t window_start_us;
+	uint64_t last_seen_us;
+	unsigned char destination[ICMP_LARGE_IPV4_LEN];
+};
+
+static struct icmp_large_slot icmp_large_table[ICMP_LARGE_SLOTS];
+static pthread_mutex_t icmp_large_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned int icmp_large_min_bytes = 1024;
+static unsigned int icmp_large_count_threshold = 5;
+static uint64_t icmp_large_window_us = 1000ULL * 1000ULL;
+
+static int icmp_large_parse( const char *str, unsigned long min, unsigned long max, unsigned long *value ){
+	const char *p;
+	char *end;
+	unsigned long v;
+	for( p = str; *p >= '0' && *p <= '9'; p++ )
+		;
+	if( p == str || *p != '\0' || ( str[0] == '0' && str[1] != '\0' ))
+		return 0;
+	errno = 0;
+	v = strtoul( str, &end, 10 );
+	if( errno != 0 || *end != '\0' || v < min || v > max )
+		return 0;
+	*value = v;
+	return 1;
+}
+
+static void icmp_large_env( const char *name, unsigned long min, unsigned long max, unsigned long *value ){
+	const char *str = getenv( name );
+	if( str != NULL && !icmp_large_parse( str, min, max, value ))
+		mmt_warn( "Rule 246: ignored %s=\"%s\": expected a decimal integer from %lu to %lu; using the default %lu",
+			name, str, min, max, *value );
+}
+
+void on_load(){
+	unsigned long min_bytes = icmp_large_min_bytes;
+	unsigned long count_threshold = icmp_large_count_threshold;
+	unsigned long window_ms = icmp_large_window_us / 1000;
+	icmp_large_env( "MMT_SEC_ICMP_LARGE_MIN_BYTES", 576, 65535, &min_bytes );
+	icmp_large_env( "MMT_SEC_ICMP_LARGE_FLOOD_COUNT", 1, 1000000, &count_threshold );
+	icmp_large_env( "MMT_SEC_ICMP_LARGE_WINDOW_MS", 100, 60000, &window_ms );
+	icmp_large_min_bytes = (unsigned int) min_bytes;
+	icmp_large_count_threshold = (unsigned int) count_threshold;
+	icmp_large_window_us = (uint64_t) window_ms * 1000;
+}
+
+void on_unload(){
+}
+
+static inline uint64_t icmp_large_now_us( const void *utime ){
+	const struct timeval *tv = (const struct timeval *) utime;
+	if( tv == NULL )
+		return 0;
+	return (uint64_t) tv->tv_sec * 1000000ULL + (uint64_t) tv->tv_usec;
+}
+
+static inline uint32_t icmp_large_hash( const unsigned char *ip ){
+	uint32_t h = 2166136261u;
+	int i;
+	for( i = 0; i < ICMP_LARGE_IPV4_LEN; i++ )
+		h = ( h ^ ip[i] ) * 16777619u;
+	return h;
+}
+
+/* Returns 1 once when one destination reaches the large-echo threshold in its current window. */
+static inline int em_icmp_large_echo_flood( const char *ip_dst, double total_len, double icmp_type, double frag_offset, double mf_flag, const void *utime ){
+	uint64_t now;
+	uint32_t hash;
+	int i, ret = 0;
+	struct icmp_large_slot *slot = NULL, *oldest = NULL;
+
+	if( ip_dst == NULL || utime == NULL || icmp_type != 8.0 || total_len < (double) icmp_large_min_bytes || frag_offset != 0.0 || mf_flag != 0.0 )
+		return 0;
+	now = icmp_large_now_us( utime );
+	hash = icmp_large_hash( (const unsigned char *) ip_dst );
+
+	pthread_mutex_lock( &icmp_large_lock );
+	for( i = 0; i < ICMP_LARGE_PROBES; i++ ){
+		struct icmp_large_slot *cand = &icmp_large_table[ (hash + i) % ICMP_LARGE_SLOTS ];
+		if( cand->used && memcmp( cand->destination, ip_dst, ICMP_LARGE_IPV4_LEN ) == 0 ){
+			slot = cand;
+			break;
+		}
+		if( oldest == NULL || !cand->used || ( oldest->used && cand->last_seen_us < oldest->last_seen_us ) )
+			oldest = cand;
+	}
+	if( slot == NULL ){
+		slot = oldest;
+		if( slot == NULL ){
+			pthread_mutex_unlock( &icmp_large_lock );
+			return 0;
+		}
+		memset( slot, 0, sizeof( *slot ) );
+		slot->used = 1;
+		memcpy( slot->destination, ip_dst, ICMP_LARGE_IPV4_LEN );
+		slot->window_start_us = now;
+	}
+	slot->last_seen_us = now;
+	if( now < slot->window_start_us || now - slot->window_start_us > icmp_large_window_us ){
+		slot->window_start_us = now;
+		slot->count = 0;
+		slot->alerted = 0;
+	}
+	slot->count++;
+	if( !slot->alerted && slot->count >= icmp_large_count_threshold ){
+		slot->alerted = 1;
+		ret = 1;
+	}
+	pthread_mutex_unlock( &icmp_large_lock );
+	return ret;
+}
+]]></embedded_functions>
+
+<property property_id="246" type_property="ATTACK"
+     description="Large ICMP echo-request flood (default: 5 echo requests of at least 1024 IPv4 bytes to one destination within 1 s)">
+    <event description="Large ICMP echo request reaching the per-destination flood threshold"
+        boolean_expression="((ip.version == 4) &amp;&amp; (#em_icmp_large_echo_flood(ip.dst, ip.tot_len, icmp.type, ip.frag_offset, ip.mf_flag, meta.utime) == 1))"/>
+</property>
+</beginning>

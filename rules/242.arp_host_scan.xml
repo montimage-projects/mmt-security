@@ -1,0 +1,163 @@
+<beginning>
+<!-- Detection Rule 242: ARP host-discovery scan.
+
+     Signal: one IPv4 ARP sender asks for many distinct target IPv4 addresses in a short window.
+     This is the host-discovery shape of a network scan. A few repeated requests for one gateway or
+     peer are normal address resolution; a host walking a subnet is not.
+
+     Parameters:
+       MMT_SEC_ARP_SCAN_MIN_TARGETS, integer default 16, range 1-64: distinct target addresses
+         in one window before one alert.
+       MMT_SEC_ARP_SCAN_WINDOW_MS, integer default 10000, range 100-60000: fixed window length.
+
+     Justification from local public-capture evaluation: the evaluated scan sender made 1089 requests
+     for 255 distinct targets after the attack onset, with all 255 distinct targets inside its busiest
+     10 s. The two normal control captures had at most 2 distinct targets per sender in any 10 s.
+     The defaults therefore sit well above the observed normal traffic and below the evaluated scan.
+
+     Bounded state: one shared table of 1024 sender slots, 8 probes, oldest-entry eviction, protected
+     by a mutex. Each slot stores at most 64 target addresses of its current fixed window and reports
+     at most once for that window. Non-IPv4 ARP, replies, slow scans and targets spread over more
+     than the window do not match.
+-->
+<embedded_functions><![CDATA[
+#include <errno.h>
+#include <pthread.h>
+#include <sys/time.h>
+
+#define ARP_SCAN_SLOTS 1024
+#define ARP_SCAN_PROBES 8
+#define ARP_SCAN_MAX_TARGETS 64
+#define ARP_IPV4_LEN 4
+
+struct arp_scan_slot {
+	uint8_t used;
+	uint8_t alerted;
+	unsigned int count;
+	uint64_t window_start_us;
+	uint64_t last_seen_us;
+	unsigned char sender[ARP_IPV4_LEN];
+	unsigned char targets[ARP_SCAN_MAX_TARGETS][ARP_IPV4_LEN];
+};
+
+static struct arp_scan_slot arp_scan_table[ARP_SCAN_SLOTS];
+static pthread_mutex_t arp_scan_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned int arp_scan_min_targets = 16;
+static uint64_t arp_scan_window_us = 10000ULL * 1000ULL;
+
+static int arp_scan_parse( const char *str, unsigned long min, unsigned long max, unsigned long *value ){
+	const char *p;
+	char *end;
+	unsigned long v;
+	for( p = str; *p >= '0' && *p <= '9'; p++ )
+		;
+	if( p == str || *p != '\0' || ( str[0] == '0' && str[1] != '\0' ))
+		return 0;
+	errno = 0;
+	v = strtoul( str, &end, 10 );
+	if( errno != 0 || *end != '\0' || v < min || v > max )
+		return 0;
+	*value = v;
+	return 1;
+}
+
+static void arp_scan_env( const char *name, unsigned long min, unsigned long max, unsigned long *value ){
+	const char *str = getenv( name );
+	if( str != NULL && !arp_scan_parse( str, min, max, value ))
+		mmt_warn( "Rule 242: ignored %s=\"%s\": expected a decimal integer from %lu to %lu; using the default %lu",
+			name, str, min, max, *value );
+}
+
+void on_load(){
+	unsigned long min_targets = arp_scan_min_targets;
+	unsigned long window_ms = arp_scan_window_us / 1000;
+	arp_scan_env( "MMT_SEC_ARP_SCAN_MIN_TARGETS", 1, ARP_SCAN_MAX_TARGETS, &min_targets );
+	arp_scan_env( "MMT_SEC_ARP_SCAN_WINDOW_MS", 100, 60000, &window_ms );
+	arp_scan_min_targets = (unsigned int) min_targets;
+	arp_scan_window_us = (uint64_t) window_ms * 1000;
+}
+
+void on_unload(){
+}
+
+static inline uint64_t arp_scan_now_us( const void *utime ){
+	const struct timeval *tv = (const struct timeval *) utime;
+	if( tv == NULL )
+		return 0;
+	return (uint64_t) tv->tv_sec * 1000000ULL + (uint64_t) tv->tv_usec;
+}
+
+static inline uint32_t arp_scan_hash( const unsigned char *ip ){
+	uint32_t h = 2166136261u;
+	int i;
+	for( i = 0; i < ARP_IPV4_LEN; i++ )
+		h = ( h ^ ip[i] ) * 16777619u;
+	return h;
+}
+
+/* Returns 1 once when one sender reaches the distinct-target threshold in its current window. */
+static inline int em_arp_host_scan( double ar_op, double ar_pro, double ar_pln, const char *ar_sip, const char *ar_tip, const void *utime ){
+	uint64_t now;
+	uint32_t hash;
+	int i, duplicate, ret = 0;
+	struct arp_scan_slot *slot = NULL, *oldest = NULL;
+
+	if( ar_op != 1.0 || ar_pro != 2048.0 || ar_pln != 4.0 || ar_sip == NULL || ar_tip == NULL || utime == NULL )
+		return 0;
+	now = arp_scan_now_us( utime );
+	hash = arp_scan_hash( (const unsigned char *) ar_sip );
+
+	pthread_mutex_lock( &arp_scan_lock );
+	for( i = 0; i < ARP_SCAN_PROBES; i++ ){
+		struct arp_scan_slot *cand = &arp_scan_table[ (hash + i) % ARP_SCAN_SLOTS ];
+		if( cand->used && memcmp( cand->sender, ar_sip, ARP_IPV4_LEN ) == 0 ){
+			slot = cand;
+			break;
+		}
+		if( oldest == NULL || !cand->used || ( oldest->used && cand->last_seen_us < oldest->last_seen_us ) )
+			oldest = cand;
+	}
+	if( slot == NULL ){
+		slot = oldest;
+		if( slot == NULL ){
+			pthread_mutex_unlock( &arp_scan_lock );
+			return 0;
+		}
+		memset( slot, 0, sizeof( *slot ) );
+		slot->used = 1;
+		memcpy( slot->sender, ar_sip, ARP_IPV4_LEN );
+		slot->window_start_us = now;
+	}
+	slot->last_seen_us = now;
+	if( now < slot->window_start_us || now - slot->window_start_us > arp_scan_window_us ){
+		slot->window_start_us = now;
+		slot->count = 0;
+		slot->alerted = 0;
+	}
+
+	duplicate = 0;
+	for( i = 0; i < (int) slot->count; i++ ){
+		if( memcmp( slot->targets[i], ar_tip, ARP_IPV4_LEN ) == 0 ){
+			duplicate = 1;
+			break;
+		}
+	}
+	if( !duplicate && slot->count < ARP_SCAN_MAX_TARGETS ){
+		memcpy( slot->targets[slot->count], ar_tip, ARP_IPV4_LEN );
+		slot->count++;
+	}
+	if( !slot->alerted && slot->count >= arp_scan_min_targets ){
+		slot->alerted = 1;
+		ret = 1;
+	}
+	pthread_mutex_unlock( &arp_scan_lock );
+	return ret;
+}
+]]></embedded_functions>
+
+<property property_id="242" type_property="ATTACK"
+     description="ARP host-discovery scan: one sender requests many distinct IPv4 targets (default: 16 distinct targets within 10 s)">
+    <event description="ARP request reaching the distinct-target scan threshold"
+        boolean_expression="((arp.ar_op == 1) &amp;&amp; (#em_arp_host_scan(arp.ar_op, arp.ar_pro, arp.ar_pln, arp.ar_sip, arp.ar_tip, meta.utime) == 1))"/>
+</property>
+</beginning>

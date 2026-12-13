@@ -1,0 +1,285 @@
+<beginning>
+<!-- Detection Rule 244: repeated TCP service probing.
+
+     Signal: one IPv4 client repeatedly probes the same server endpoint (server IPv4 address and
+     port) in a fixed window. A probe is counted only when the connection's SYN receives a SYN-ACK
+     and the client then sends payload within the handshake window. This distinguishes service
+     probing from a one-way or spoofed SYN flood and from a bare connection-completion flood:
+     those floods either do not complete handshakes or do not send an application probe and must
+     not be relabelled as scans.
+
+     Parameters:
+       MMT_SEC_TCP_SERVICE_MIN_CONNECTIONS, integer default 30, range 2-1024: payload-bearing
+         probed connections to one endpoint in one window before one alert.
+       MMT_SEC_TCP_SERVICE_WINDOW_MS, integer default 60000, range 1000-600000: fixed counting window.
+       MMT_SEC_TCP_SERVICE_HANDSHAKE_MS, integer default 1000, range 1-10000: maximum age of a SYN
+         whose client payload still completes the probe. 1000 ms is the initial RTO specified by
+         RFC 6298; this is state hygiene, not a scan-rate threshold.
+
+     Justification from local public-capture evaluation: the evaluated service-probing capture had
+     510 payload-bearing connections to one endpoint, one about every 1.209 s (50 in each full
+     60 s), while its normal control capture had no such repeated-endpoint traffic. The two Siemens
+     normal control captures had at most 2 TCP connection initiations in any 10 s. A client that
+     legitimately polls one API at a similar rate can match; tune the count or window for such a
+     deployment.
+
+     Bounded state: shared tables protected by one mutex: 4096 flow slots for pending handshakes and
+     1024 endpoint slots, both with 8 probes and oldest-entry eviction. Each endpoint reports at most
+     once per fixed window. IPv6, handshakes not observed in both directions, connections without
+     client payload, scanning below the count, and scans spread over more than the window do not
+     match. A flood or exploit that itself uses repeated payload-bearing connections to one endpoint
+     is indistinguishable at this layer and also matches.
+-->
+<embedded_functions><![CDATA[
+#include <errno.h>
+#include <pthread.h>
+#include <sys/time.h>
+
+#define TCP_SERVICE_FLOW_SLOTS 4096
+#define TCP_SERVICE_ENDPOINT_SLOTS 1024
+#define TCP_SERVICE_PROBES 8
+#define TCP_SERVICE_IPV4_LEN 4
+
+struct tcp_service_flow {
+	uint8_t used;
+	uint8_t answered;
+	uint64_t syn_time_us;
+	uint64_t last_seen_us;
+	unsigned char client[TCP_SERVICE_IPV4_LEN];
+	unsigned char server[TCP_SERVICE_IPV4_LEN];
+	uint16_t client_port;
+	uint16_t server_port;
+};
+
+struct tcp_service_endpoint {
+	uint8_t used;
+	uint8_t alerted;
+	unsigned int count;
+	uint64_t window_start_us;
+	uint64_t last_seen_us;
+	unsigned char client[TCP_SERVICE_IPV4_LEN];
+	unsigned char server[TCP_SERVICE_IPV4_LEN];
+	uint16_t server_port;
+};
+
+static struct tcp_service_flow tcp_service_flows[TCP_SERVICE_FLOW_SLOTS];
+static struct tcp_service_endpoint tcp_service_endpoints[TCP_SERVICE_ENDPOINT_SLOTS];
+static pthread_mutex_t tcp_service_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned int tcp_service_min_connections = 30;
+static uint64_t tcp_service_window_us = 60000ULL * 1000ULL;
+static uint64_t tcp_service_handshake_us = 1000ULL * 1000ULL;
+
+static int tcp_service_parse( const char *str, unsigned long min, unsigned long max, unsigned long *value ){
+	const char *p;
+	char *end;
+	unsigned long v;
+	for( p = str; *p >= '0' && *p <= '9'; p++ )
+		;
+	if( p == str || *p != '\0' || ( str[0] == '0' && str[1] != '\0' ))
+		return 0;
+	errno = 0;
+	v = strtoul( str, &end, 10 );
+	if( errno != 0 || *end != '\0' || v < min || v > max )
+		return 0;
+	*value = v;
+	return 1;
+}
+
+static void tcp_service_env( const char *name, unsigned long min, unsigned long max, unsigned long *value ){
+	const char *str = getenv( name );
+	if( str != NULL && !tcp_service_parse( str, min, max, value ))
+		mmt_warn( "Rule 244: ignored %s=\"%s\": expected a decimal integer from %lu to %lu; using the default %lu",
+			name, str, min, max, *value );
+}
+
+void on_load(){
+	unsigned long min_connections = tcp_service_min_connections;
+	unsigned long window_ms = tcp_service_window_us / 1000;
+	unsigned long handshake_ms = tcp_service_handshake_us / 1000;
+	tcp_service_env( "MMT_SEC_TCP_SERVICE_MIN_CONNECTIONS", 2, 1024, &min_connections );
+	tcp_service_env( "MMT_SEC_TCP_SERVICE_WINDOW_MS", 1000, 600000, &window_ms );
+	tcp_service_env( "MMT_SEC_TCP_SERVICE_HANDSHAKE_MS", 1, 10000, &handshake_ms );
+	tcp_service_min_connections = (unsigned int) min_connections;
+	tcp_service_window_us = (uint64_t) window_ms * 1000;
+	tcp_service_handshake_us = (uint64_t) handshake_ms * 1000;
+}
+
+void on_unload(){
+}
+
+static inline uint64_t tcp_service_now_us( const void *utime ){
+	const struct timeval *tv = (const struct timeval *) utime;
+	if( tv == NULL )
+		return 0;
+	return (uint64_t) tv->tv_sec * 1000000ULL + (uint64_t) tv->tv_usec;
+}
+
+static inline uint32_t tcp_service_mix( uint32_t h ){
+	h ^= h >> 16;
+	h *= 0x85ebca6bu;
+	h ^= h >> 13;
+	h *= 0xc2b2ae35u;
+	h ^= h >> 16;
+	return h;
+}
+
+static inline uint32_t tcp_service_flow_hash( const char *client, const char *server, uint16_t client_port, uint16_t server_port ){
+	uint32_t h = 2166136261u;
+	int i;
+	for( i = 0; i < TCP_SERVICE_IPV4_LEN; i++ ){
+		h = ( h ^ ((const unsigned char *) client)[i] ) * 16777619u;
+		h = ( h ^ ((const unsigned char *) server)[i] ) * 16777619u;
+	}
+	h = ( h ^ client_port ) * 16777619u;
+	h = ( h ^ server_port ) * 16777619u;
+	return tcp_service_mix( h );
+}
+
+static inline int tcp_service_flow_match( const struct tcp_service_flow *flow, const char *client, const char *server, uint16_t client_port, uint16_t server_port ){
+	return memcmp( flow->client, client, TCP_SERVICE_IPV4_LEN ) == 0
+		&& memcmp( flow->server, server, TCP_SERVICE_IPV4_LEN ) == 0
+		&& flow->client_port == client_port
+		&& flow->server_port == server_port;
+}
+
+static inline struct tcp_service_flow *tcp_service_flow_find( const char *client, const char *server, uint16_t client_port, uint16_t server_port ){
+	uint32_t hash = tcp_service_flow_hash( client, server, client_port, server_port );
+	int i;
+	for( i = 0; i < TCP_SERVICE_PROBES; i++ ){
+		struct tcp_service_flow *cand = &tcp_service_flows[ (hash + i) % TCP_SERVICE_FLOW_SLOTS ];
+		if( cand->used && tcp_service_flow_match( cand, client, server, client_port, server_port ) )
+			return cand;
+	}
+	return NULL;
+}
+
+static inline struct tcp_service_flow *tcp_service_flow_add( const char *client, const char *server, uint16_t client_port, uint16_t server_port, uint64_t now ){
+	uint32_t hash = tcp_service_flow_hash( client, server, client_port, server_port );
+	int i;
+	struct tcp_service_flow *oldest = NULL;
+	for( i = 0; i < TCP_SERVICE_PROBES; i++ ){
+		struct tcp_service_flow *cand = &tcp_service_flows[ (hash + i) % TCP_SERVICE_FLOW_SLOTS ];
+		if( cand->used && tcp_service_flow_match( cand, client, server, client_port, server_port ) )
+			return cand;
+		if( oldest == NULL || !cand->used || ( oldest->used && cand->last_seen_us < oldest->last_seen_us ) )
+			oldest = cand;
+	}
+	if( oldest == NULL )
+		return NULL;
+	memset( oldest, 0, sizeof( *oldest ) );
+	oldest->used = 1;
+	memcpy( oldest->client, client, TCP_SERVICE_IPV4_LEN );
+	memcpy( oldest->server, server, TCP_SERVICE_IPV4_LEN );
+	oldest->client_port = client_port;
+	oldest->server_port = server_port;
+	oldest->syn_time_us = now;
+	oldest->last_seen_us = now;
+	return oldest;
+}
+
+static inline uint32_t tcp_service_endpoint_hash( const char *client, const char *server, uint16_t server_port ){
+	uint32_t h = 2166136261u;
+	int i;
+	for( i = 0; i < TCP_SERVICE_IPV4_LEN; i++ ){
+		h = ( h ^ ((const unsigned char *) client)[i] ) * 16777619u;
+		h = ( h ^ ((const unsigned char *) server)[i] ) * 16777619u;
+	}
+	h = ( h ^ server_port ) * 16777619u;
+	return tcp_service_mix( h );
+}
+
+static inline int tcp_service_endpoint_match( const struct tcp_service_endpoint *endpoint, const char *client, const char *server, uint16_t server_port ){
+	return memcmp( endpoint->client, client, TCP_SERVICE_IPV4_LEN ) == 0
+		&& memcmp( endpoint->server, server, TCP_SERVICE_IPV4_LEN ) == 0
+		&& endpoint->server_port == server_port;
+}
+
+static inline int tcp_service_count_probe( const char *client, const char *server, uint16_t server_port, uint64_t now ){
+	uint32_t hash = tcp_service_endpoint_hash( client, server, server_port );
+	int i, ret = 0;
+	struct tcp_service_endpoint *slot = NULL, *oldest = NULL;
+	for( i = 0; i < TCP_SERVICE_PROBES; i++ ){
+		struct tcp_service_endpoint *cand = &tcp_service_endpoints[ (hash + i) % TCP_SERVICE_ENDPOINT_SLOTS ];
+		if( cand->used && tcp_service_endpoint_match( cand, client, server, server_port ) ){
+			slot = cand;
+			break;
+		}
+		if( oldest == NULL || !cand->used || ( oldest->used && cand->last_seen_us < oldest->last_seen_us ) )
+			oldest = cand;
+	}
+	if( slot == NULL ){
+		slot = oldest;
+		if( slot == NULL )
+			return 0;
+		memset( slot, 0, sizeof( *slot ) );
+		slot->used = 1;
+		memcpy( slot->client, client, TCP_SERVICE_IPV4_LEN );
+		memcpy( slot->server, server, TCP_SERVICE_IPV4_LEN );
+		slot->server_port = server_port;
+		slot->window_start_us = now;
+	}
+	slot->last_seen_us = now;
+	if( now < slot->window_start_us || now - slot->window_start_us > tcp_service_window_us ){
+		slot->window_start_us = now;
+		slot->count = 0;
+		slot->alerted = 0;
+	}
+	slot->count++;
+	if( !slot->alerted && slot->count >= tcp_service_min_connections ){
+		slot->alerted = 1;
+		ret = 1;
+	}
+	return ret;
+}
+
+/* Tracks TCP handshakes and returns 1 once payload-bearing probes of one endpoint reach the threshold. */
+static inline int em_tcp_service_scan( const char *ip_src, const char *ip_dst, double src_port, double dest_port, double flags, double payload_len, const void *utime ){
+	uint64_t now;
+	uint16_t sport = (uint16_t) src_port;
+	uint16_t dport = (uint16_t) dest_port;
+	unsigned int f = (unsigned int) flags;
+	int ret = 0;
+	struct tcp_service_flow *flow;
+
+	if( ip_src == NULL || ip_dst == NULL || utime == NULL )
+		return 0;
+	now = tcp_service_now_us( utime );
+	pthread_mutex_lock( &tcp_service_lock );
+
+	if( ( f & 0x12 ) == 0x02 ){
+		/* Client SYN. A retransmission keeps its original SYN time; a reused tuple after an old attempt starts again. */
+		flow = tcp_service_flow_add( ip_src, ip_dst, sport, dport, now );
+		if( flow != NULL ){
+			if( flow->syn_time_us == 0 || now - flow->syn_time_us > tcp_service_handshake_us ){
+				flow->answered = 0;
+				flow->syn_time_us = now;
+			}
+			flow->last_seen_us = now;
+		}
+	}else if( ( f & 0x12 ) == 0x12 ){
+		/* Server SYN-ACK: the packet's addresses are the reverse of the client-oriented flow key. */
+		flow = tcp_service_flow_find( ip_dst, ip_src, dport, sport );
+		if( flow != NULL && now - flow->syn_time_us <= tcp_service_handshake_us ){
+			flow->answered = 1;
+			flow->last_seen_us = now;
+		}
+	}else if( ( f & 0x10 ) != 0 && ( f & 0x02 ) == 0 && payload_len > 0.0 ){
+		/* First client payload completes the counted probe at most once. */
+		flow = tcp_service_flow_find( ip_src, ip_dst, sport, dport );
+		if( flow != NULL && flow->answered && now - flow->syn_time_us <= tcp_service_handshake_us ){
+			ret = tcp_service_count_probe( ip_src, ip_dst, dport, now );
+			flow->used = 0;
+		}
+	}
+
+	pthread_mutex_unlock( &tcp_service_lock );
+	return ret;
+}
+]]></embedded_functions>
+
+<property property_id="244" type_property="ATTACK"
+     description="Repeated TCP service probing: one IPv4 client sends payload on many completed connections to the same endpoint (default: 30 probes within 60 s)">
+    <event description="Payload-bearing TCP probe reaching the repeated-service-probing threshold"
+        boolean_expression="((ip.version == 4) &amp;&amp; (#em_tcp_service_scan(ip.src, ip.dst, tcp.src_port, tcp.dest_port, tcp.flags, tcp.payload_len, meta.utime) == 1))"/>
+</property>
+</beginning>

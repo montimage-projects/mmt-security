@@ -7,6 +7,15 @@
      Defaults: 100 SYN within 1000 ms. They can be changed with the environment variables
        MMT_SEC_SYN_FLOOD_THRESHOLD  (number of SYN, from 1 to 1000000000)
        MMT_SEC_SYN_FLOOD_WINDOW_MS  (window length in milliseconds, from 1 to 3600000)
+     A second, reserved-port mode applies only to TCP destination port 0. Port 0 is reserved and is not a
+     service port on which a normal TCP connection can be established, so a sustained stream of connection
+     attempts to it is anomalous even below the fast flood rate. Its defaults are 100 SYN within 10000 ms:
+       MMT_SEC_SYN_FLOOD_PORT0_THRESHOLD  (number of SYN, from 1 to 1000000000)
+       MMT_SEC_SYN_FLOOD_PORT0_WINDOW_MS  (window length in milliseconds, from 1 to 3600000)
+     The public capture this rule was measured on had exactly 100 reserved-port SYN per 10 s (one every
+     100 ms for 240 s), while its two normal control captures had at most 2 TCP connection attempts in any
+     10 s and none to port 0; the high-rate onset subset had 242291 in one second. These are deployment
+     tunables, not proof of intent.
      A value must be a decimal integer in that range, without sign, leading zero or other character; any
      other value is reported with a warning and the default is used. The values in effect are logged when
      one of the variables is set.
@@ -40,14 +49,18 @@
 
 static unsigned long em_syn_flood_threshold = 100;
 static uint64_t      em_syn_flood_window_us = 1000 * 1000;
+static unsigned long em_syn_flood_port0_threshold = 100;
+static uint64_t      em_syn_flood_port0_window_us = 10000 * 1000;
 static uint32_t      em_syn_flood_seed;     //hash seed, drawn in on_load()
 
 typedef struct {
 	uint32_t ip;          //destination IPv4 address, network order
 	uint16_t port;        //destination port
 	uint8_t  used;
-	uint64_t start_us;    //start of the current window
-	unsigned long count;  //SYN counted in the current window
+	uint64_t start_us;       //start of the current fast window
+	unsigned long count;     //SYN counted in the current fast window
+	uint64_t port0_start_us; //start of the current reserved-port window
+	unsigned long port0_count; //reserved-port SYN counted in that window
 } em_syn_flood_slot_t;
 
 static em_syn_flood_slot_t em_syn_flood_table[ EM_SYN_FLOOD_SLOTS ];
@@ -109,11 +122,18 @@ static void em_syn_flood_set_seed(){
 
 void on_load(){
 	unsigned long window_ms = em_syn_flood_window_us / 1000;
+	unsigned long port0_window_ms = em_syn_flood_port0_window_us / 1000;
 	int is_set = em_syn_flood_getenv( "MMT_SEC_SYN_FLOOD_THRESHOLD", EM_SYN_FLOOD_THRESHOLD_MAX, &em_syn_flood_threshold );
+	int is_port0_set;
 	is_set |= em_syn_flood_getenv( "MMT_SEC_SYN_FLOOD_WINDOW_MS", EM_SYN_FLOOD_WINDOW_MS_MAX, &window_ms );
 	em_syn_flood_window_us = (uint64_t) window_ms * 1000;
+	is_port0_set = em_syn_flood_getenv( "MMT_SEC_SYN_FLOOD_PORT0_THRESHOLD", EM_SYN_FLOOD_THRESHOLD_MAX, &em_syn_flood_port0_threshold );
+	is_port0_set |= em_syn_flood_getenv( "MMT_SEC_SYN_FLOOD_PORT0_WINDOW_MS", EM_SYN_FLOOD_WINDOW_MS_MAX, &port0_window_ms );
+	em_syn_flood_port0_window_us = (uint64_t) port0_window_ms * 1000;
 	if( is_set )
 		mmt_info( "Rule 57: SYN flood threshold: %lu SYN within %lu ms", em_syn_flood_threshold, window_ms );
+	if( is_port0_set )
+		mmt_info( "Rule 57: reserved-port SYN flood threshold: %lu SYN within %lu ms", em_syn_flood_port0_threshold, port0_window_ms );
 	em_syn_flood_set_seed();
 }
 
@@ -163,25 +183,38 @@ static inline int em_syn_flood_rate_reached( const void *ip_dst, double port, co
 		}
 	}
 
-	//new destination in this slot, or its window is over: start a new window
-	if( !slot->used || slot->ip != ip || slot->port != p || now - slot->start_us > em_syn_flood_window_us ){
-		slot->used     = 1;
-		slot->ip       = ip;
-		slot->port     = p;
+	//new destination in this slot: start both windows. Otherwise each window resets independently.
+	if( !slot->used || slot->ip != ip || slot->port != p ){
+		slot->used          = 1;
+		slot->ip            = ip;
+		slot->port          = p;
+		slot->start_us      = now;
+		slot->count         = 0;
+		slot->port0_start_us = now;
+		slot->port0_count   = 0;
+	}else if( now - slot->start_us > em_syn_flood_window_us ){
 		slot->start_us = now;
 		slot->count    = 0;
 	}
 	slot->count ++;
 	ret = ( slot->count == em_syn_flood_threshold );
+	if( p == 0 ){
+		if( slot->port0_count == 0 || now - slot->port0_start_us > em_syn_flood_port0_window_us ){
+			slot->port0_start_us = now;
+			slot->port0_count    = 0;
+		}
+		slot->port0_count ++;
+		ret = ret || ( slot->port0_count == em_syn_flood_port0_threshold );
+	}
 	pthread_mutex_unlock( &em_syn_flood_lock );
 	return ret;
 }
 ]]></embedded_functions>
 <property value="THEN" delay_units="ms" delay_min="0" delay_max="0" property_id="57" type_property="ATTACK"
-    description="SYN flood: high SYN rate to one destination, replies not required (default: 100 SYN within 1 s to one IP address and port)">
+    description="SYN flood: high SYN rate to one destination, replies not required (default: 100 SYN within 1 s to one IP address and port; 100 SYN within 10 s to reserved TCP port 0)">
     <event value="COMPUTE" event_id="1"
            description="TCP SYN that reaches the threshold for its destination IP address and port"
-           boolean_expression="((tcp.flags == 2)&amp;&amp;(#em_syn_flood_rate_reached(ip.dst, tcp.dest_port, meta.utime) == 1))"/>
+           boolean_expression="((tcp.syn == 1)&amp;&amp;(tcp.ack == 0)&amp;&amp;(#em_syn_flood_rate_reached(ip.dst, tcp.dest_port, meta.utime) == 1))"/>
     <event value="COMPUTE" event_id="2"
            description="Print source and destination of IP"
            boolean_expression="(ip.src != ip.dst)"/>

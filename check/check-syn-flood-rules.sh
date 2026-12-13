@@ -144,7 +144,7 @@ echo
 echo "Testing rule 57 against 8 ports crafted to share the victim's home slot (unseeded hash)"
 PCAP57C=check/pcap/57.syn_flood_crafted_ports.pcap
 n=$(alerts 57 "$PCAP57C" MMT_SEC_SYN_FLOOD_HASH_SEED=0)
-v=$(cat "$TMP"/out/*.csv 2>/dev/null | grep -c '^[^,]*,[^,]*,[^,]*,[^,]*,57,.*"ip.dst","192.168.1.10"\],\["tcp.dest_port",80\]')
+v=$(cat "$TMP"/out/*.csv 2>/dev/null | grep -c '^[^,]*,[^,]*,[^,]*,[^,]*,57,.*"ip.dst","192.168.1.10"\],\["tcp.dest_port",80')
 echo "  MMT_SEC_SYN_FLOOD_HASH_SEED=0: $n alert(s), $v for the victim 192.168.1.10:80"
 [ "$n" = 2 ] || fail "rule 57 gives $n alerts on $PCAP57C with the unseeded hash, expected 2"
 [ "$v" = 1 ] || fail "rule 57 does not report the victim 192.168.1.10:80 of $PCAP57C with the unseeded hash"

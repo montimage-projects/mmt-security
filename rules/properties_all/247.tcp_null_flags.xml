@@ -1,0 +1,134 @@
+<beginning>
+<!-- Detection Rule 247: TCP packet with every control flag clear.
+
+     TCP uses the control bits to open, maintain, reset and close a connection. Once a connection is
+     established RFC 9293 requires ACK to be set; before that, SYN, RST or FIN carries the state
+     transition. A packet with all control bits clear is therefore not a valid ordinary TCP segment
+     and is the classic NULL-scan/flag-anomaly primitive. One packet is already anomalous, so this
+     rule has no detection count threshold.
+
+     Reporting parameter:
+       MMT_SEC_TCP_NULL_REPORT_MS, integer default 1000, range 0-60000: minimum interval between
+         reports for one IPv4 destination. This suppresses duplicates only; it does not make the
+         first packet wait for a rate threshold. Set 0 to report every NULL-flag packet.
+
+     The evaluated public capture sent 2293 such packets to one victim at 10/s. At the default cadence
+     the first packet alerts immediately and repeats are limited to one report per destination per
+     second. Bounded state: one shared table of 1024 destination slots, 8 probes, oldest-entry
+     eviction, protected by a mutex. IPv6 NULL-flag packets are not tracked by this IPv4 rule.
+-->
+<embedded_functions><![CDATA[
+#include <errno.h>
+#include <pthread.h>
+#include <sys/time.h>
+
+#define TCP_NULL_SLOTS 1024
+#define TCP_NULL_PROBES 8
+#define TCP_NULL_IPV4_LEN 4
+
+struct tcp_null_slot {
+	uint8_t used;
+	uint64_t last_report_us;
+	uint64_t last_seen_us;
+	unsigned char destination[TCP_NULL_IPV4_LEN];
+};
+
+static struct tcp_null_slot tcp_null_table[TCP_NULL_SLOTS];
+static pthread_mutex_t tcp_null_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t tcp_null_report_us = 1000ULL * 1000ULL;
+
+static int tcp_null_parse( const char *str, unsigned long min, unsigned long max, unsigned long *value ){
+	const char *p;
+	char *end;
+	unsigned long v;
+	for( p = str; *p >= '0' && *p <= '9'; p++ )
+		;
+	if( p == str || *p != '\0' || ( str[0] == '0' && str[1] != '\0' ))
+		return 0;
+	errno = 0;
+	v = strtoul( str, &end, 10 );
+	if( errno != 0 || *end != '\0' || v < min || v > max )
+		return 0;
+	*value = v;
+	return 1;
+}
+
+void on_load(){
+	const char *str = getenv( "MMT_SEC_TCP_NULL_REPORT_MS" );
+	unsigned long report_ms = tcp_null_report_us / 1000;
+	if( str != NULL ){
+		if( tcp_null_parse( str, 0, 60000, &report_ms ) )
+			tcp_null_report_us = (uint64_t) report_ms * 1000;
+		else
+			mmt_warn( "Rule 247: ignored MMT_SEC_TCP_NULL_REPORT_MS=\"%s\": expected a decimal integer from 0 to 60000; using the default %lu",
+				str, tcp_null_report_us / 1000 );
+	}
+}
+
+void on_unload(){
+}
+
+static inline uint64_t tcp_null_now_us( const void *utime ){
+	const struct timeval *tv = (const struct timeval *) utime;
+	if( tv == NULL )
+		return 0;
+	return (uint64_t) tv->tv_sec * 1000000ULL + (uint64_t) tv->tv_usec;
+}
+
+static inline uint32_t tcp_null_hash( const unsigned char *ip ){
+	uint32_t h = 2166136261u;
+	int i;
+	for( i = 0; i < TCP_NULL_IPV4_LEN; i++ )
+		h = ( h ^ ip[i] ) * 16777619u;
+	return h;
+}
+
+/* Returns 1 for the first NULL-flag packet per destination, then at most once per report interval. */
+static inline int em_tcp_null_report( const char *ip_dst, const void *utime ){
+	uint64_t now;
+	uint32_t hash;
+	int i, ret = 0;
+	struct tcp_null_slot *slot = NULL, *oldest = NULL;
+
+	if( ip_dst == NULL || utime == NULL )
+		return 0;
+	now = tcp_null_now_us( utime );
+	hash = tcp_null_hash( (const unsigned char *) ip_dst );
+
+	pthread_mutex_lock( &tcp_null_lock );
+	for( i = 0; i < TCP_NULL_PROBES; i++ ){
+		struct tcp_null_slot *cand = &tcp_null_table[ (hash + i) % TCP_NULL_SLOTS ];
+		if( cand->used && memcmp( cand->destination, ip_dst, TCP_NULL_IPV4_LEN ) == 0 ){
+			slot = cand;
+			break;
+		}
+		if( oldest == NULL || !cand->used || ( oldest->used && cand->last_seen_us < oldest->last_seen_us ) )
+			oldest = cand;
+	}
+	if( slot == NULL ){
+		slot = oldest;
+		if( slot == NULL ){
+			pthread_mutex_unlock( &tcp_null_lock );
+			return 0;
+		}
+		memset( slot, 0, sizeof( *slot ) );
+		slot->used = 1;
+		memcpy( slot->destination, ip_dst, TCP_NULL_IPV4_LEN );
+		ret = 1;
+	}else if( tcp_null_report_us == 0 || now < slot->last_report_us || now - slot->last_report_us >= tcp_null_report_us ){
+		ret = 1;
+	}
+	slot->last_seen_us = now;
+	if( ret )
+		slot->last_report_us = now;
+	pthread_mutex_unlock( &tcp_null_lock );
+	return ret;
+}
+]]></embedded_functions>
+
+<property property_id="247" type_property="ATTACK"
+     description="TCP NULL flag anomaly: every TCP control flag is clear (first packet alerts; default repeat cadence one report per destination per second)">
+    <event description="TCP packet with all control flags clear"
+        boolean_expression="((ip.version == 4) &amp;&amp; (tcp.flags == 0) &amp;&amp; (#em_tcp_null_report(ip.dst, meta.utime) == 1))"/>
+</property>
+</beginning>

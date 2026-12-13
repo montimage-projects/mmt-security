@@ -1,0 +1,158 @@
+<beginning>
+<!-- Detection Rule 245: repeated invalid same-host ICMP redirects.
+
+     RFC 792 redirects are sent by a gateway to the host that originated the datagram. A redirect
+     whose outer IPv4 source is also its outer IPv4 destination claims that the target host is the
+     gateway redirecting itself; in the evaluated public capture this shape was used to inject routes
+     toward an attacker-controlled address. That capture repeats the invalid redirects in pairs about
+     12 s apart, with a pair about every 35 s. Requiring a repeat makes the verdict an active redirect
+     injection signal rather than a one-off malformed or mis-captured packet, while the 60 s window
+     contains either repeated shape with margin.
+
+     Detection parameters:
+       MMT_SEC_ICMP_REDIRECT_THRESHOLD, integer default 2, range 2-1000: same-host redirects from/to
+         one IPv4 victim needed for a verdict. The window opens at the first redirect of a sequence
+         and is reset after a verdict.
+       MMT_SEC_ICMP_REDIRECT_WINDOW_MS, integer default 60000, range 1-3600000: maximum age of the
+         window in milliseconds.
+
+     Bounded state: one shared table of 1024 victim slots, 8 probes, oldest-entry eviction, protected
+     by a mutex. Limits: this is an anomaly signal, not proof of intent. IPv6/NDP and redirects inside
+     tunnels are outside this IPv4 rule.
+-->
+<embedded_functions><![CDATA[
+#include <errno.h>
+#include <pthread.h>
+#include <sys/time.h>
+
+#define ICMP_REDIRECT_SLOTS 1024
+#define ICMP_REDIRECT_PROBES 8
+#define ICMP_REDIRECT_IPV4_LEN 4
+
+struct icmp_redirect_slot {
+	uint8_t used;
+	uint64_t count;
+	uint64_t window_start_us;
+	uint64_t last_seen_us;
+	unsigned char victim[ICMP_REDIRECT_IPV4_LEN];
+};
+
+static struct icmp_redirect_slot icmp_redirect_table[ICMP_REDIRECT_SLOTS];
+static pthread_mutex_t icmp_redirect_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t icmp_redirect_threshold = 2;
+static uint64_t icmp_redirect_window_us = 60000ULL * 1000ULL;
+
+static int icmp_redirect_parse( const char *str, unsigned long min, unsigned long max, unsigned long *value ){
+	const char *p;
+	char *end;
+	unsigned long v;
+	for( p = str; *p >= '0' && *p <= '9'; p++ )
+		;
+	if( p == str || *p != '\0' || ( str[0] == '0' && str[1] != '\0' ))
+		return 0;
+	errno = 0;
+	v = strtoul( str, &end, 10 );
+	if( errno != 0 || *end != '\0' || v < min || v > max )
+		return 0;
+	*value = v;
+	return 1;
+}
+
+void on_load(){
+	const char *str;
+	unsigned long value;
+
+	str = getenv( "MMT_SEC_ICMP_REDIRECT_THRESHOLD" );
+	if( str != NULL ){
+		if( icmp_redirect_parse( str, 2, 1000, &value ) )
+			icmp_redirect_threshold = value;
+		else
+			mmt_warn( "Rule 245: ignored MMT_SEC_ICMP_REDIRECT_THRESHOLD=\"%s\": expected a decimal integer from 2 to 1000; using the default %lu",
+				str, (unsigned long) icmp_redirect_threshold );
+	}
+	str = getenv( "MMT_SEC_ICMP_REDIRECT_WINDOW_MS" );
+	if( str != NULL ){
+		if( icmp_redirect_parse( str, 1, 3600000, &value ) )
+			icmp_redirect_window_us = (uint64_t) value * 1000;
+		else
+			mmt_warn( "Rule 245: ignored MMT_SEC_ICMP_REDIRECT_WINDOW_MS=\"%s\": expected a decimal integer from 1 to 3600000; using the default %lu",
+				str, (unsigned long) ( icmp_redirect_window_us / 1000 ));
+	}
+}
+
+void on_unload(){
+}
+
+static inline uint64_t icmp_redirect_now_us( const void *utime ){
+	const struct timeval *tv = (const struct timeval *) utime;
+	if( tv == NULL )
+		return 0;
+	return (uint64_t) tv->tv_sec * 1000000ULL + (uint64_t) tv->tv_usec;
+}
+
+static inline uint32_t icmp_redirect_hash( const unsigned char *ip ){
+	uint32_t h = 2166136261u;
+	int i;
+	for( i = 0; i < ICMP_REDIRECT_IPV4_LEN; i++ )
+		h = ( h ^ ip[i] ) * 16777619u;
+	return h;
+}
+
+/* Returns 1 when one victim reaches the configured repeat count inside its window. */
+static inline int em_icmp_redirect_repeat( const char *ip_dst, const void *utime ){
+	uint64_t now;
+	uint32_t hash;
+	int i, ret = 0;
+	struct icmp_redirect_slot *slot = NULL, *oldest = NULL;
+
+	if( ip_dst == NULL || utime == NULL )
+		return 0;
+	now = icmp_redirect_now_us( utime );
+	hash = icmp_redirect_hash( (const unsigned char *) ip_dst );
+
+	pthread_mutex_lock( &icmp_redirect_lock );
+	for( i = 0; i < ICMP_REDIRECT_PROBES; i++ ){
+		struct icmp_redirect_slot *cand = &icmp_redirect_table[ (hash + i) % ICMP_REDIRECT_SLOTS ];
+		if( cand->used && memcmp( cand->victim, ip_dst, ICMP_REDIRECT_IPV4_LEN ) == 0 ){
+			slot = cand;
+			break;
+		}
+		if( oldest == NULL || !cand->used || ( oldest->used && cand->last_seen_us < oldest->last_seen_us ) )
+			oldest = cand;
+	}
+	if( slot == NULL ){
+		slot = oldest;
+		if( slot == NULL ){
+			pthread_mutex_unlock( &icmp_redirect_lock );
+			return 0;
+		}
+		memset( slot, 0, sizeof( *slot ) );
+		slot->used = 1;
+		memcpy( slot->victim, ip_dst, ICMP_REDIRECT_IPV4_LEN );
+		slot->count = 1;
+		slot->window_start_us = now;
+	}else{
+		if( now < slot->window_start_us || now - slot->window_start_us >= icmp_redirect_window_us ){
+			slot->count = 1;
+			slot->window_start_us = now;
+		}else{
+			slot->count++;
+			if( slot->count >= icmp_redirect_threshold ){
+				ret = 1;
+				slot->count = 0;
+				slot->window_start_us = now;
+			}
+		}
+	}
+	slot->last_seen_us = now;
+	pthread_mutex_unlock( &icmp_redirect_lock );
+	return ret;
+}
+]]></embedded_functions>
+
+<property property_id="245" type_property="ATTACK"
+     description="Repeated invalid ICMP redirects whose IPv4 source is also their destination (default: 2 same-host redirects within 60 s)">
+    <event description="ICMP redirect with identical outer source and destination"
+        boolean_expression="((ip.version == 4) &amp;&amp; ((icmp.type == 5) &amp;&amp; ((ip.src == ip.dst) &amp;&amp; (#em_icmp_redirect_repeat(ip.dst, meta.utime) == 1))))"/>
+</property>
+</beginning>
