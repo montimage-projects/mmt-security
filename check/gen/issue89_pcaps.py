@@ -153,7 +153,7 @@ def syn_reserved_port_rows(out):
     write(out, "57.syn_urg_reserved_port.attack.pcap", attack)
 
     benign = []
-    for i in range(99):
+    for i in range(49):
         benign.append(tcp_pkt(i * 0.1, f"10.20.{i // 256}.{(i % 254) + 1}", victim, 47000 + i, 0, "S"))
     write(out, "57.syn_reserved_port.benign.pcap", benign)
 
