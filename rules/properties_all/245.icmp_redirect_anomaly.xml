@@ -18,7 +18,10 @@
 
      Bounded state: one shared table of 1024 victim slots, 8 probes, oldest-entry eviction, protected
      by a mutex. Limits: this is an anomaly signal, not proof of intent. IPv6/NDP and redirects inside
-     tunnels are outside this IPv4 rule.
+     tunnels are outside this IPv4 rule. Redirects in the ordinary gateway shape, where the outer source
+     is a real gateway rather than the victim itself, do not match either: they can be legitimate RFC 792
+     traffic, so detecting their abuse needs topology or plausibility evidence this anomaly rule does
+     not have.
 -->
 <embedded_functions><![CDATA[
 #include <errno.h>
