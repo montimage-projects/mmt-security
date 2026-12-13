@@ -2,6 +2,7 @@
 # The captures are synthetic lab captures. Verify with: awk '!/^#/ && NF {print $2 "  " $1}' issue53.sha256 | sha256sum -c -
 plugin.233.modbus-unauth-write.attack.pcap 5a8fd2c3a6e239f9fdd4ac1418efda11af6540085a89a7010de9fd1da3c8902f
 plugin.233.modbus-unauth-write.benign.pcap 72990adcad16a19c3f5fef931179a6b30f0de10733fe37fb2ca9d58cb35cb5bd
+plugin.233.modbus-legitimate-write.benign.pcap b25d21f411ba0ece1508697c3264c850871bbdda4a1688146c762d63364599be
 plugin.234.modbus-flood.attack.pcap 38d347a8fa78645dc3feffde94d9e10b33bc1aa01a056886bc7bba6be84b1ac5
 plugin.234.modbus-flood.benign.pcap 03d4976cbb99a1c07fd96f8fa2675a68909d9c103d81229853c209d89ac1020d
 plugin.235.s7comm-write-stop.attack.pcap 10d8b1d00ead4e6b134dfae5f4347696f30b73242d03a8f7507c3dfbd724319d

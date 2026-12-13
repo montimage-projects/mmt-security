@@ -33,7 +33,9 @@
 
      Thresholds: there is no count or time threshold. The only detection parameter is
      MMT_SEC_MODBUS_WRITE_ALLOW; writes are safety-relevant individual commands, so one request is
-     enough to report.
+     enough to report. The allowlist is the chosen authorization mechanism because writer identity,
+     not the time since capture start, distinguishes legitimate engineering traffic: a learning
+     window would need an unjustified duration and would hide writes that occur inside it.
 
      Look-alikes: a legitimate engineering workstation writing a coil or register alerts unless its
      address is in MMT_SEC_MODBUS_WRITE_ALLOW. A capture that starts after regular writes have begun
@@ -140,7 +142,7 @@ static inline int em_modbus_unauthorized_or_new_writer( const char *ip_src, cons
 ]]></embedded_functions>
 
 <property property_id="233" type_property="ATTACK"
-     description="Modbus/TCP write request (function 5, 6, 15 or 16) by an unauthorized or previously unseen writer; MMT_SEC_MODBUS_WRITE_ALLOW is a comma-separated IPv4 allowlist">
+     description="Modbus/TCP write request (function 5, 6, 15 or 16) outside the operator-configured legitimate-writer IPv4 allowlist MMT_SEC_MODBUS_WRITE_ALLOW; empty allowlist reports the first writer seen per source once as change detection">
     <event description="Client-to-server Modbus write request outside the write policy"
         boolean_expression="((((MODBUS_EXAMPLE.function_code == 5) || (MODBUS_EXAMPLE.function_code == 6)) || ((MODBUS_EXAMPLE.function_code == 15) || (MODBUS_EXAMPLE.function_code == 16))) &amp;&amp; ((tcp.dest_port == 502) &amp;&amp; ((tcp.src_port &gt; 0) &amp;&amp; ((ip.src != ip.dst) &amp;&amp; (#em_modbus_unauthorized_or_new_writer(ip.src, meta.utime) == 1)))))"/>
 </property>
