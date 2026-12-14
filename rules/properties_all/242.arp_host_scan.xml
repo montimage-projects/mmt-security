@@ -1,6 +1,8 @@
 <beginning>
 <!-- Detection Rule 242: ARP host-discovery scan.
 
+     Attack: remote system discovery maps live hosts on a local segment, for example by walking
+     target addresses with broadcast ARP requests before follow-on access or lateral movement.
      Signal: one physical ARP sender broadcasts requests for many distinct target IPv4 addresses
      in a short window. This is the host-discovery shape of a network scan. A few repeated requests
      for one gateway or peer are normal address resolution; unicast cache-refresh requests are also
@@ -23,6 +25,10 @@
      by a mutex. Each slot stores at most 64 target addresses of its current fixed window and reports
      at most once for that window. Non-IPv4 ARP, replies, unicast or multicast Ethernet requests,
      slow scans and targets spread over more than the window do not match.
+
+     Sources: https://attack.mitre.org/techniques/T1018/ (MITRE ATT&CK Remote System Discovery);
+       detection: none found in the searched public ATT&CK detection guidance.
+     References: ATT&CK T1018; CVE none found
 -->
 <embedded_functions><![CDATA[
 #include <errno.h>

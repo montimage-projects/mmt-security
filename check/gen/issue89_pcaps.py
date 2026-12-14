@@ -36,8 +36,8 @@ def arp_request(t, src_ip, dst_ip, src_mac=ATT_MAC, eth_dst="ff:ff:ff:ff:ff:ff")
     return stamp(eth(src_mac, eth_dst) / ARP(op=1, hwsrc=src_mac, psrc=src_ip, hwdst="00:00:00:00:00:00", pdst=dst_ip), t)
 
 
-def tcp_pkt(t, src, dst, sport, dport, flags, src_mac=ATT_MAC, dst_mac=VIC_MAC):
-    return stamp(eth(src_mac, dst_mac) / IP(src=src, dst=dst) / TCP(sport=sport, dport=dport, flags=flags, seq=1000), t)
+def tcp_pkt(t, src, dst, sport, dport, flags, src_mac=ATT_MAC, dst_mac=VIC_MAC, seq=1000, ack=0):
+    return stamp(eth(src_mac, dst_mac) / IP(src=src, dst=dst) / TCP(sport=sport, dport=dport, flags=flags, seq=seq, ack=ack), t)
 
 
 def arp_rows(out):
@@ -69,8 +69,8 @@ def horizontal_rows(out):
     write(out, "243.tcp_horizontal_scan.benign.pcap", benign)
 
 
-def tcp_payload(t, src, dst, sport, dport, payload, src_mac=ATT_MAC, dst_mac=SRV_MAC):
-    return stamp(eth(src_mac, dst_mac) / IP(src=src, dst=dst) / TCP(sport=sport, dport=dport, flags="PA", seq=1001) / Raw(payload), t)
+def tcp_payload(t, src, dst, sport, dport, payload, src_mac=ATT_MAC, dst_mac=SRV_MAC, seq=1001, ack=0):
+    return stamp(eth(src_mac, dst_mac) / IP(src=src, dst=dst) / TCP(sport=sport, dport=dport, flags="PA", seq=seq, ack=ack) / Raw(payload), t)
 
 
 def service_connection_rows(count, client_payloads, close=True):
@@ -80,20 +80,30 @@ def service_connection_rows(count, client_payloads, close=True):
     for i in range(count):
         base = i * 1.0
         sport = 43000 + i
-        packets.append(tcp_pkt(base, client, server, sport, 8080, "S", ATT_MAC, SRV_MAC))
-        packets.append(tcp_pkt(base + 0.001, server, client, 8080, sport, "SA", SRV_MAC, ATT_MAC))
-        packets.append(tcp_pkt(base + 0.002, client, server, sport, 8080, "A", ATT_MAC, SRV_MAC))
+        client_seq = 1000
+        server_seq = 1000
+        packets.append(tcp_pkt(base, client, server, sport, 8080, "S", ATT_MAC, SRV_MAC, client_seq, 0))
+        packets.append(tcp_pkt(base + 0.001, server, client, 8080, sport, "SA", SRV_MAC, ATT_MAC, server_seq, client_seq + 1))
+        client_seq += 1
+        server_seq += 1
+        packets.append(tcp_pkt(base + 0.002, client, server, sport, 8080, "A", ATT_MAC, SRV_MAC, client_seq, server_seq))
         at = base + 0.003
         for _ in range(client_payloads):
-            packets.append(tcp_payload(at, client, server, sport, 8080, b"probe\n", ATT_MAC, SRV_MAC))
-            packets.append(tcp_payload(at + 0.001, server, client, 8080, sport, b"ok\n", SRV_MAC, ATT_MAC))
+            request = b"probe\n"
+            response = b"ok\n"
+            packets.append(tcp_payload(at, client, server, sport, 8080, request, ATT_MAC, SRV_MAC, client_seq, server_seq))
+            client_seq += len(request)
+            packets.append(tcp_payload(at + 0.001, server, client, 8080, sport, response, SRV_MAC, ATT_MAC, server_seq, client_seq))
+            server_seq += len(response)
             at += 0.002
         if close == "rst":
-            packets.append(tcp_pkt(at, server, client, 8080, sport, "RA", SRV_MAC, ATT_MAC))
+            packets.append(tcp_pkt(at, server, client, 8080, sport, "RA", SRV_MAC, ATT_MAC, server_seq, client_seq))
         elif close:
-            packets.append(tcp_pkt(at, client, server, sport, 8080, "FA", ATT_MAC, SRV_MAC))
-            packets.append(tcp_pkt(at + 0.001, server, client, 8080, sport, "FA", SRV_MAC, ATT_MAC))
-            packets.append(tcp_pkt(at + 0.002, client, server, sport, 8080, "A", ATT_MAC, SRV_MAC))
+            packets.append(tcp_pkt(at, client, server, sport, 8080, "FA", ATT_MAC, SRV_MAC, client_seq, server_seq))
+            client_seq += 1
+            packets.append(tcp_pkt(at + 0.001, server, client, 8080, sport, "FA", SRV_MAC, ATT_MAC, server_seq, client_seq))
+            server_seq += 1
+            packets.append(tcp_pkt(at + 0.002, client, server, sport, 8080, "A", ATT_MAC, SRV_MAC, client_seq, server_seq))
     return packets
 
 

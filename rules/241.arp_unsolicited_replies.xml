@@ -7,6 +7,9 @@
      spoofing normally repeats one victim-directed binding; the visible conflict completes on
      restoration. In the evaluated public captures, rule 241 is the inside-window detector.
 
+     Attack: ARP cache poisoning sends victim-directed replies that bind another host's IPv4
+     address to the attacker's link-layer address, positioning the attacker to intercept or relay
+     traffic.
      Signal: repeated victim-directed unicast ARP replies for one (claimed IPv4, victim IPv4,
      victim MAC) tuple that have no matching ARP request. A burst must contain at least one reply
      whose Ethernet source is the ARP sender hardware address, as RFC 826 places the sender's
@@ -48,6 +51,10 @@
      241.arp_unsolicited_replies.relayed.benign.pcap
      952c9944744774a05c5331047155fdb8fc579b80f81b80ce72e9bf5ded7ce190
      also produces none.
+
+     Sources: https://attack.mitre.org/techniques/T1557/002/ (MITRE ATT&CK ARP Cache Poisoning);
+       detection: none found in the searched public ATT&CK detection guidance.
+     References: ATT&CK T1557.002; CVE none found
 -->
 <embedded_functions><![CDATA[
 #include <sys/time.h>
