@@ -17,6 +17,19 @@
      plant forwarding pattern, while relayed frames can still complete a burst after direct
      cache-poisoning evidence. This is an anomaly consistent with cache poisoning, not proof by itself.
 
+     Packet-shape evidence from the evaluated GSBP-CP S0 capture (no payload content
+     inspected): normal ARP is dominated by solicited pairs. 10.10.10.107 asks 10.10.10.50
+     5,597 times and receives 5,573 replies; it also asks gateway 10.10.10.1 2,059 times.
+     The original alerting tuple is victim-directed replies claiming gateway 10.10.10.1 for
+     victim 10.10.10.107. Direct cache-poisoning frames carry the attacking interface's
+     hardware address in both the Ethernet source and the ARP sender hardware address. In the
+     two bursts dropped by this narrowing, five such replies arrive at about 1 s intervals
+     from the relaying Ethernet source while the ARP sender hardware address remains the
+     legitimate gateway's; no direct cache-poisoning frame appears in either burst. Those
+     bursts are restoration/relayed evidence around plausibly unlabelled spoofing activity,
+     not the plant's normal solicited ARP pattern. The nine bursts with direct evidence remain
+     detected.
+
      Parameters:
        MMT_SEC_ARP_UNSOLICITED_MIN_REPLIES, integer default 3: number of unsolicited replies
          in one burst before one alert.

@@ -11,6 +11,18 @@
      the claimed sender IPv4 is zero in RFC 5227 address-conflict probes, so keying by it would merge
      different physical hosts into one, and a scanner rotating it would look like many senders.
 
+     Packet-shape evidence from the evaluated TU Wien subset (no payload content inspected):
+     the two alerts outside the documented windows come from the same physical sender
+     (192.168.10.91) as the documented scans. In one continuation it broadcasts requests for
+     116 distinct targets in 6.496 s; in the other, for 48 distinct targets in 3.495 s. During
+     the documented scan cluster the same sender broadcasts 588 requests for 236 distinct
+     targets in 5.997 s. In those same outside-window extracts, the normal control host
+     192.168.10.150 broadcasts only 13 requests for 2 distinct targets over about 13 s in one
+     and 8 requests for 2 distinct targets over about 4 s in the other. The outside-window
+     alerts are therefore scan continuations/plausibly unlabelled activity rather than benign
+     plant behaviour; the low-rate fixed-peer requests are benign plant behaviour, and unicast
+     cache refresh is excluded before counting.
+
      Parameters:
        MMT_SEC_ARP_SCAN_MIN_TARGETS, integer default 16, range 1-64: distinct target addresses
          in one window before one alert.

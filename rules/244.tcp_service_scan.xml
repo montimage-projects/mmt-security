@@ -16,6 +16,19 @@
      either do not complete handshakes or do not send an application probe and must not be
      relabelled as scans.
 
+     Packet-shape evidence from the evaluated normal captures (no payload content inspected):
+     in a 65 s KIT normal-window sample, 10.0.0.10 opens 35 short cyclic connections to
+     10.0.0.24:102 (about 32/min). Every one has exactly one distinct 22-byte client payload
+     sequence range, no server payload, no orderly close, and a server reset within about
+     10 ms. That is cyclic plant behaviour, not one-request/close service probing. In the
+     GSBP-CP S0 burst, 40 near-simultaneous connections from 10.10.10.101 to
+     10.10.10.107:5020 each send two distinct 1-byte client payload sequence ranges about
+     8 s apart, receive no server payload, and close after about 15 s. That concentrated
+     scan-like burst is plausibly unlabelled activity rather than normal cyclic plant
+     behaviour, but it is outside this rule's narrowed one-request probe shape. The evaluated
+     Zero-SWARM service-probing connections repeat about once every 1.2 s to one endpoint
+     with exactly one client payload sequence range, server evidence, and a client close.
+
      Parameters:
        MMT_SEC_TCP_SERVICE_MIN_CONNECTIONS, integer default 30, range 2-1024: payload-bearing
          probed connections to one endpoint in one window before one alert.
