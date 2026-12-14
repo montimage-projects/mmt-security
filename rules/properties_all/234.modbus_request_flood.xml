@@ -7,7 +7,9 @@
      upper-cased label, MODBUS_EXAMPLE, which mmt-security matches case-sensitively.
 
      Attack: A Modbus/TCP client overwhelms a server with a high-rate burst of requests.
-     Signal: client-to-server MODBUS_EXAMPLE requests on TCP destination port 502, counted per client/server pair in a one-second default window; distinctive because benign polling stays below the documented default.
+     Signal: client-to-server MODBUS_EXAMPLE requests on TCP destination port 502, counted with
+     the distinct request-bearing TCP source ports of the same client/server pair in a one-second
+     default window; distinctive because normal Modbus polling reuses one or a few connections.
      Sources: https://attack.mitre.org/techniques/T0814/; detection: none found - searched public Modbus security guidance and the supplied lab documentation
      References: ATT&CK T0814; CVE none found
 
@@ -17,35 +19,58 @@
 
      Signal: client-to-server Modbus requests on TCP destination port 502. All function codes count;
      the lab flood uses Read Holding Registers (function 3), so a rule limited to writes would miss it.
+     A TCP source port identifies the client side of one connection here, so counting distinct source
+     ports needs no SYN in the capture and also works when the capture starts after the connections.
 
-     Rule logic: for each IPv4 client/server pair, count requests in a fixed window. More than
-     MMT_SEC_MODBUS_FLOOD_LIMIT requests inside MMT_SEC_MODBUS_FLOOD_WINDOW_S seconds is reported once
-     per window. The defaults are 20 requests in 1 second. They are justified by the validation data:
-     the benign Modbus polling captures have 46 requests in about 8.15 s as a whole (about 6 requests
-     in any one-second window per client, split across two servers), while the attack trace carries
-     100 function-3 requests and its verification requires at least 40 in a two-second window. The
-     default therefore sits above the supplied benign polling rate and below the attack rate. It is a
-     deployment parameter, not a universal Modbus rate limit; tune both variables for the polled
-     inventory. The per-thread table tracks 4096 client/server pairs; a pair evicted after unusual
-     churn restarts as a new pair. Alerts carry ip.src, ip.dst, tcp.src_port and tcp.dest_port.
+     Rule logic: for each IPv4 client/server pair, count requests and distinct TCP source ports in a
+     fixed window. More than MMT_SEC_MODBUS_FLOOD_LIMIT requests from more than
+     MMT_SEC_MODBUS_FLOOD_SOURCE_LIMIT distinct source ports inside MMT_SEC_MODBUS_FLOOD_WINDOW_S
+     seconds is reported once per window. Both conditions must hold: the request count excludes sparse
+     connection churn, while the source-port count excludes high-rate polling that reuses one or a few
+     normal Modbus connections. The defaults are 20 requests and 10 source ports in 1 second.
 
-     Look-alikes: fast scanning, batch commissioning or a very short polling period can cross the
-     default. Raising the limit or the window makes the rule less sensitive; lowering them does the
-     reverse. A flood spread below the limit in every window, sent by enough distinct client/server
-     pairs, using a port other than 502, using IPv6 (the counter keys the IPv4 ip.src and ip.dst
-     attributes), or split so that the plugin does not decode the first ADU is missed.
+     The defaults are justified by the validation data. The supplied benign Modbus polling captures
+     have at most 3 requests, hence at most 3 request-bearing source ports, per client/server pair in
+     a one-second window. The normal-start polling-burst check capture runs at a nominal 40 requests/s
+     per pair and reaches 40 requests in a fixed one-second window, on one long-lived
+     connection per server. In the public normal captures evaluated for this
+     rule, the TU Wien client/server pairs reach 40-41 requests in a fixed one-second window but use
+     only one source port per pair, and the Zero-SWARM normal captures reach 45-46 requests in a fixed
+     one-second window, again on one source port. Request/response imbalance does not separate these
+     streams (they are balanced), and a sustained-duration test does not fit the supplied flood, whose
+     attacker sends 80 requests in about 20 ms. That flood uses 80 distinct source ports in the same
+     window. The source-port default of 10 is therefore more than three times the highest benign
+     fan-out observed (3) and eight times below the validated flood's fan-out (80). The
+     request-count default of 20 is the prior validation value, above the supplied benign polling
+     maximum of 3 and below the flood's 80; it is retained as the volume leg, not as a standalone
+     separator. They are deployment parameters, not universal Modbus limits; tune all three variables
+     for the polled inventory.
+
+     The per-thread tables track 4096 client/server pairs and 4096 pair/source-port entries. A pair or
+     port entry evicted after unusual churn restarts as a new entry, which can undercount or overcount
+     that window. Alerts carry ip.src, ip.dst, tcp.src_port and tcp.dest_port.
+
+     Look-alikes: batch commissioning, scanning or a poller implementation that opens many
+     request-bearing connections to one server in the same window can cross the conjunction; tune the
+     documented parameters for that inventory. Raising either limit makes the rule less sensitive;
+     lowering one does the reverse. A flood spread below either limit in every window, sent over one
+     or a few long-lived connections, sent by enough distinct client/server pairs, using a port other
+     than 502, using IPv6 (the counter keys the IPv4 ip.src and ip.dst attributes), or split so that
+     the plugin does not decode the first ADU is missed. A source port reused after a close inside one
+     window is counted once.
 
      Validation traces (supplied synthetic lab suite, SHA-256): attack
      modbus-flood 38d347a8fa78645dc3feffde94d9e10b33bc1aa01a056886bc7bba6be84b1ac5; benign
      modbus-flood 03d4976cbb99a1c07fd96f8fa2675a68909d9c103d81229853c209d89ac1020d and benign-only
-     modbus-polling d54c1057a95df712aa78926217937c9c00a4265dcedf1525d518519cae176fdb.
+     modbus-polling d54c1057a95df712aa78926217937c9c00a4265dcedf1525d518519cae176fdb. The deterministic
+     synthetic polling-burst check capture is generated by check/gen/modbus_polling_burst_pcap.py.
 
      Sources fetched/read: MITRE ATT&CK for ICS T0814 (https://attack.mitre.org/techniques/T0814/),
      which describes high-volume requests in a short time; CAPEC-125; Modbus Application Protocol
      Specification V1.1b3 (https://www.modbus.org/file/secure/modbusprotocolspecification.pdf);
-     mmt-plugin-generator examples/modbus plugin.yaml and examples/README.md; the lab attack.md,
-     benign.md and verify.json files named above. CVE: none found - searched MITRE CVE and the
-     issue/lab references for a protocol-abuse CVE.
+     Modbus Messaging on TCP/IP Implementation Guide V1.0b; mmt-plugin-generator examples/modbus
+     plugin.yaml and examples/README.md; the lab attack.md, benign.md and verify.json files named
+     above. CVE: none found - searched MITRE CVE and the issue/lab references for a protocol-abuse CVE.
 -->
 <embedded_functions><![CDATA[
 #include <sys/time.h>
@@ -59,18 +84,32 @@ struct modbus_flood_slot {
 	uint8_t  used;
 	uint8_t  reported;
 	uint32_t count;
+	uint32_t source_count;
 	double   window_start;
 	double   last_seen;
 };
 
+struct modbus_flood_port_slot {
+	uint32_t src;
+	uint32_t dst;
+	uint16_t port;
+	uint8_t  used;
+	double   last_seen;
+};
+
 static __thread struct modbus_flood_slot modbus_flood_table[MODBUS_FLOOD_SLOTS];
+static __thread struct modbus_flood_port_slot modbus_flood_port_table[MODBUS_FLOOD_SLOTS];
 static uint32_t modbus_flood_limit = 20;
+static uint32_t modbus_flood_source_limit = 10;
 static double   modbus_flood_window_s = 1.0;
 
 void on_load(){
 	const char *str = getenv("MMT_SEC_MODBUS_FLOOD_LIMIT");
 	if( str != NULL && atoi( str ) > 0 )
 		modbus_flood_limit = (uint32_t) atoi( str );
+	str = getenv("MMT_SEC_MODBUS_FLOOD_SOURCE_LIMIT");
+	if( str != NULL && atoi( str ) > 0 )
+		modbus_flood_source_limit = (uint32_t) atoi( str );
 	str = getenv("MMT_SEC_MODBUS_FLOOD_WINDOW_S");
 	if( str != NULL && atof( str ) > 0 )
 		modbus_flood_window_s = atof( str );
@@ -86,14 +125,49 @@ static inline double em_modbus_time_seconds( const void *utime ){
 	return (double) tv->tv_sec + (double) tv->tv_usec / 1000000.0;
 }
 
+/* Returns 0 the first time a pair/source-port entry is seen in one pair window,
+   1 when it was already counted in that window. Open addressing over a
+   per-thread table, with the least-recently-seen probe entry evicted after
+   unusual churn. */
+static inline int em_modbus_port_seen( uint32_t src, uint32_t dst, uint16_t port,
+		double window_start, double now ){
+	uint32_t h, i;
+	struct modbus_flood_port_slot *oldest = NULL;
+
+	h = (src * 2654435761u) ^ (dst * 40503u) ^ ((uint32_t) port * 974711u);
+	for( i = 0; i < MODBUS_FLOOD_PROBES; i++ ){
+		struct modbus_flood_port_slot *c = &modbus_flood_port_table[ (h + i) % MODBUS_FLOOD_SLOTS ];
+		if( c->used && c->src == src && c->dst == dst && c->port == port ){
+			if( c->last_seen >= window_start && c->last_seen <= now ){
+				c->last_seen = now;
+				return 1;
+			}
+			c->last_seen = now;
+			return 0;
+		}
+		if( oldest == NULL || !c->used || (oldest->used && c->last_seen < oldest->last_seen) )
+			oldest = c;
+	}
+	if( oldest == NULL )
+		return 1;
+	oldest->used = 1;
+	oldest->src = src;
+	oldest->dst = dst;
+	oldest->port = port;
+	oldest->last_seen = now;
+	return 0;
+}
+
 /* Returns 1 once per fixed window, on the request that makes a client/server
-   pair exceed the configured limit. */
-static inline int em_modbus_request_flood( const char *ip_src, const char *ip_dst, const void *utime ){
+   pair exceed both the configured request and distinct-source-port limits. */
+static inline int em_modbus_request_flood( const char *ip_src, const char *ip_dst,
+		double src_port, const void *utime ){
 	uint32_t src, dst, h, i;
+	uint16_t port = (uint16_t) src_port;
 	double now;
 	struct modbus_flood_slot *s = NULL, *oldest = NULL;
 
-	if( ip_src == NULL || ip_dst == NULL || utime == NULL )
+	if( ip_src == NULL || ip_dst == NULL || utime == NULL || port == 0 )
 		return 0;
 	memcpy( &src, ip_src, sizeof( src ) );
 	memcpy( &dst, ip_dst, sizeof( dst ) );
@@ -117,6 +191,7 @@ static inline int em_modbus_request_flood( const char *ip_src, const char *ip_ds
 		s->src = src;
 		s->dst = dst;
 		s->count = 0;
+		s->source_count = 0;
 		s->reported = 0;
 		s->window_start = now;
 	}
@@ -124,10 +199,14 @@ static inline int em_modbus_request_flood( const char *ip_src, const char *ip_ds
 	if( now - s->window_start >= modbus_flood_window_s ){
 		s->window_start = now;
 		s->count = 0;
+		s->source_count = 0;
 		s->reported = 0;
 	}
 	s->count++;
-	if( s->count > modbus_flood_limit && !s->reported ){
+	if( !em_modbus_port_seen( src, dst, port, s->window_start, now ) )
+		s->source_count++;
+	if( s->count > modbus_flood_limit && s->source_count > modbus_flood_source_limit
+			&& !s->reported ){
 		s->reported = 1;
 		return 1;
 	}
@@ -136,8 +215,8 @@ static inline int em_modbus_request_flood( const char *ip_src, const char *ip_ds
 ]]></embedded_functions>
 
 <property property_id="234" type_property="ATTACK"
-     description="Modbus/TCP request flooding: one client/server pair sends more than MMT_SEC_MODBUS_FLOOD_LIMIT (default 20) requests within MMT_SEC_MODBUS_FLOOD_WINDOW_S (default 1) seconds">
-    <event description="Client-to-server Modbus request over the flood limit"
-        boolean_expression="((MODBUS_EXAMPLE.function_code &gt; 0) &amp;&amp; ((tcp.dest_port == 502) &amp;&amp; ((tcp.src_port &gt; 0) &amp;&amp; ((ip.src != ip.dst) &amp;&amp; (#em_modbus_request_flood(ip.src, ip.dst, meta.utime) == 1)))))"/>
+     description="Modbus/TCP request flooding: one client/server pair sends more than MMT_SEC_MODBUS_FLOOD_LIMIT (default 20) requests from more than MMT_SEC_MODBUS_FLOOD_SOURCE_LIMIT (default 10) distinct TCP source ports within MMT_SEC_MODBUS_FLOOD_WINDOW_S (default 1) seconds">
+    <event description="Client-to-server Modbus request over the flood request and connection fan-out limits"
+        boolean_expression="((MODBUS_EXAMPLE.function_code &gt; 0) &amp;&amp; ((tcp.dest_port == 502) &amp;&amp; ((tcp.src_port &gt; 0) &amp;&amp; ((ip.src != ip.dst) &amp;&amp; (#em_modbus_request_flood(ip.src, ip.dst, tcp.src_port, meta.utime) == 1)))))"/>
 </property>
 </beginning>
