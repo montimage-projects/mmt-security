@@ -653,7 +653,8 @@ ISSUE53_RULE_SO := $(patsubst %,rules/%.so,$(ISSUE53_RULE_STEMS))
 ISSUE53_TEST_NAMES := plugin.233.modbus-unauth-write.attack \
 	plugin.233.modbus-unauth-write.benign \
 	plugin.233.modbus-legitimate-write.benign plugin.234.modbus-flood.attack \
-	plugin.234.modbus-flood.benign plugin.235.s7comm-write-stop.attack \
+	plugin.234.modbus-flood.benign plugin.234.modbus-polling-burst.benign \
+	plugin.235.s7comm-write-stop.attack \
 	plugin.235.s7comm-write-stop.benign plugin.236.mqtt-wildcard-subscribe.attack \
 	plugin.236.mqtt-wildcard-subscribe.benign plugin.237.mqtt-clientid-clone.attack \
 	plugin.237.mqtt-clientid-clone.benign plugin.238.mqtt-connect-flood.attack \
