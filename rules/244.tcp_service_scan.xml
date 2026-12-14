@@ -2,11 +2,14 @@
 <!-- Detection Rule 244: repeated TCP service probing.
 
      Signal: one IPv4 client repeatedly probes the same server endpoint (server IPv4 address and
-     port) in a fixed window. A probe is counted only when the connection's SYN receives a SYN-ACK
-     and the client then sends payload within the handshake window. This distinguishes service
-     probing from a one-way or spoofed SYN flood and from a bare connection-completion flood:
-     those floods either do not complete handshakes or do not send an application probe and must
-     not be relabelled as scans.
+     port) in a fixed window. A probe is counted only when the connection's SYN receives a SYN-ACK,
+     the client sends exactly one payload-bearing packet within the handshake window, and the
+     connection is then closed with a FIN in both directions. This distinguishes short
+     connect-probe-close service probing from cyclic plant traffic: evaluated normal S7 polling
+     exchanges several request/response messages on each connection, so it is not a probe under
+     this rule. It also distinguishes probing from a one-way or spoofed SYN flood and from a bare
+     connection-completion flood: those floods either do not complete handshakes or do not send an
+     application probe and must not be relabelled as scans.
 
      Parameters:
        MMT_SEC_TCP_SERVICE_MIN_CONNECTIONS, integer default 30, range 2-1024: payload-bearing
@@ -16,19 +19,24 @@
          whose client payload still completes the probe. 1000 ms is the initial RTO specified by
          RFC 6298; this is state hygiene, not a scan-rate threshold.
 
-     Justification from local public-capture evaluation: the evaluated service-probing capture had
-     510 payload-bearing connections to one endpoint, one about every 1.209 s (50 in each full
-     60 s), while its normal control capture had no such repeated-endpoint traffic. The two Siemens
-     normal control captures had at most 2 TCP connection initiations in any 10 s. A client that
-     legitimately polls one API at a similar rate can match; tune the count or window for such a
-     deployment.
+     Justification from local public-capture evaluation: the evaluated Zero-SWARM service-probing
+     capture had 510 connections to one endpoint, one about every 1.209 s (50 in each full 60 s);
+     every one had exactly one client payload-bearing packet and FINs in both directions. The
+     evaluated flooding capture had 493 connections of the same shape, and the lab multi-source
+     capture had 80 per source. In contrast, the evaluated normal KIT S7 endpoint either reset the
+     connection after one client payload-bearing packet or carried a multi-message exchange, and
+     the evaluated GSBP burst sent a second small client payload several seconds later before
+     closing in both directions. A client that
+     legitimately makes repeated one-request/close connections to one API at a similar rate can
+     still match; tune the count or window for such a deployment.
 
      Bounded state: shared tables protected by one mutex: 4096 flow slots for pending handshakes and
      1024 endpoint slots, both with 8 probes and oldest-entry eviction. Each endpoint reports at most
-     once per fixed window. IPv6, handshakes not observed in both directions, connections without
-     client payload, scanning below the count, and scans spread over more than the window do not
-     match. A flood or exploit that itself uses repeated payload-bearing connections to one endpoint
-     is indistinguishable at this layer and also matches.
+     once per fixed window. IPv6, handshakes not observed in both directions, connections with zero
+     or more than one client payload-bearing packet, connections reset or not observed closing with
+     both FINs, scanning below the count, and scans spread over more than the window do not match. A flood or exploit
+     that itself uses repeated one-request/close connections to one endpoint is indistinguishable
+     at this layer and also matches.
 -->
 <embedded_functions><![CDATA[
 #include <errno.h>
@@ -43,6 +51,8 @@
 struct tcp_service_flow {
 	uint8_t used;
 	uint8_t answered;
+	uint8_t payload_segments; /* 0, 1, or 2 for "more than one" */
+	uint8_t fin_seen;         /* bit 0: client FIN, bit 1: server FIN */
 	uint64_t syn_time_us;
 	uint64_t last_seen_us;
 	unsigned char client[TCP_SERVICE_IPV4_LEN];
@@ -232,7 +242,7 @@ static inline int tcp_service_count_probe( const char *client, const char *serve
 	return ret;
 }
 
-/* Tracks TCP handshakes and returns 1 once payload-bearing probes of one endpoint reach the threshold. */
+/* Tracks TCP handshakes and returns 1 once closed one-request probes of one endpoint reach the threshold. */
 static inline int em_tcp_service_scan( const char *ip_src, const char *ip_dst, double src_port, double dest_port, double flags, double payload_len, const void *utime ){
 	uint64_t now;
 	uint16_t sport = (uint16_t) src_port;
@@ -252,6 +262,8 @@ static inline int em_tcp_service_scan( const char *ip_src, const char *ip_dst, d
 		if( flow != NULL ){
 			if( flow->syn_time_us == 0 || now - flow->syn_time_us > tcp_service_handshake_us ){
 				flow->answered = 0;
+				flow->payload_segments = 0;
+				flow->fin_seen = 0;
 				flow->syn_time_us = now;
 			}
 			flow->last_seen_us = now;
@@ -263,12 +275,35 @@ static inline int em_tcp_service_scan( const char *ip_src, const char *ip_dst, d
 			flow->answered = 1;
 			flow->last_seen_us = now;
 		}
-	}else if( ( f & 0x10 ) != 0 && ( f & 0x02 ) == 0 && payload_len > 0.0 ){
-		/* First client payload completes the counted probe at most once. */
+	}else if( ( f & 0x02 ) == 0 ){
+		/* Non-SYN packets. Payload is significant only in the client direction; a close in
+		 * either direction is significant. Process payload before FIN so a FIN can share the
+		 * single payload-bearing packet. payload_segments saturates at 2, meaning >1. */
+		int client_direction = 1;
 		flow = tcp_service_flow_find( ip_src, ip_dst, sport, dport );
-		if( flow != NULL && flow->answered && now - flow->syn_time_us <= tcp_service_handshake_us ){
-			ret = tcp_service_count_probe( ip_src, ip_dst, dport, now );
-			flow->used = 0;
+		if( flow == NULL ){
+			flow = tcp_service_flow_find( ip_dst, ip_src, dport, sport );
+			client_direction = 0;
+		}
+		if( flow != NULL ){
+			if( client_direction && ( f & 0x10 ) != 0 && payload_len > 0.0 ){
+				if( flow->answered && now - flow->syn_time_us <= tcp_service_handshake_us ){
+					if( flow->payload_segments < 2 )
+						flow->payload_segments++;
+				}else{
+					flow->payload_segments = 2;
+				}
+			}
+			if( ( f & 0x01 ) != 0 )
+				flow->fin_seen |= client_direction ? 1 : 2;
+			if( ( f & 0x04 ) != 0 ){
+				/* A reset is not a completed service interaction. It closes the tuple without a probe. */
+				flow->used = 0;
+			}else if( flow->fin_seen == 3 ){
+				if( flow->answered && flow->payload_segments == 1 )
+					ret = tcp_service_count_probe( flow->client, flow->server, flow->server_port, now );
+				flow->used = 0;
+			}
 		}
 	}
 
@@ -278,8 +313,8 @@ static inline int em_tcp_service_scan( const char *ip_src, const char *ip_dst, d
 ]]></embedded_functions>
 
 <property property_id="244" type_property="ATTACK"
-     description="Repeated TCP service probing: one IPv4 client sends payload on many completed connections to the same endpoint (default: 30 probes within 60 s)">
-    <event description="Payload-bearing TCP probe reaching the repeated-service-probing threshold"
+     description="Repeated TCP service probing: one IPv4 client sends one request on many closed connections to the same endpoint (default: 30 probes within 60 s)">
+    <event description="Closed one-request TCP probe reaching the repeated-service-probing threshold"
         boolean_expression="((ip.version == 4) &amp;&amp; (#em_tcp_service_scan(ip.src, ip.dst, tcp.src_port, tcp.dest_port, tcp.flags, tcp.payload_len, meta.utime) == 1))"/>
 </property>
 </beginning>

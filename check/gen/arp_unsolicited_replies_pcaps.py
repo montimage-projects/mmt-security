@@ -82,6 +82,23 @@ def attack(path):
     write(path, pkts)
 
 
+def relayed_benign(path):
+    pkts = []
+    relay_mac = "02:00:00:00:00:99"
+    for i in range(5):
+        reply(
+            pkts,
+            float(i),
+            relay_mac,
+            VICTIM_MAC,
+            ATTACKER_MAC,
+            GATEWAY,
+            VICTIM_MAC,
+            VICTIM,
+        )
+    write(path, pkts)
+
+
 def benign(path):
     pkts = []
     for i in range(5):
@@ -110,3 +127,4 @@ if __name__ == "__main__":
     out = sys.argv[1] if len(sys.argv) > 1 else "."
     attack(f"{out}/241.arp_unsolicited_replies.attack.pcap")
     benign(f"{out}/241.arp_unsolicited_replies.benign.pcap")
+    relayed_benign(f"{out}/241.arp_unsolicited_replies.relayed.benign.pcap")

@@ -8,8 +8,11 @@
      restoration. In the evaluated public captures, rule 241 is the inside-window detector.
 
      Signal: repeated victim-directed unicast ARP replies for one (claimed IPv4, victim IPv4,
-     victim MAC) tuple that have no matching ARP request. This is an anomaly consistent with
-     cache poisoning, not proof by itself.
+     victim MAC) tuple that have no matching ARP request. A burst must contain at least one reply
+     whose Ethernet source is the ARP sender hardware address, as RFC 826 places the sender's
+     hardware address in both; a purely relayed or translated burst is excluded as a plausible
+     plant forwarding pattern, while relayed frames can still complete a burst after direct
+     cache-poisoning evidence. This is an anomaly consistent with cache poisoning, not proof by itself.
 
      Parameters:
        MMT_SEC_ARP_UNSOLICITED_MIN_REPLIES, integer default 3: number of unsolicited replies
@@ -31,7 +34,9 @@
      Limits: redundant gateways/standby routers or capture-start/missed requests can look like
      unsolicited repetitions; tune the parameters or use the alert as triage. Broadcast/multicast
      replies, zero sender MACs, replies whose ARP target MAC differs from the Ethernet destination,
-     slow repetitions beyond the window, IPv6/NDP, and invisible VLAN/encapsulated traffic do not match.
+     bursts consisting only of replies whose ARP sender MAC differs from the Ethernet source
+     (relayed/translated frames), slow repetitions beyond the window, IPv6/NDP, and invisible
+     VLAN/encapsulated traffic do not match.
 
      Validation traces (synthetic lab pcaps, SHA-256): attack
      241.arp_unsolicited_replies.attack.pcap
@@ -39,7 +44,10 @@
      produces one alert at the third reply; benign
      241.arp_unsolicited_replies.benign.pcap
      36fca5464791db8df75c2c884f428f5cd2a519378ca1fe678d8b0238124145fc
-     produces none.
+     produces none; relayed benign
+     241.arp_unsolicited_replies.relayed.benign.pcap
+     952c9944744774a05c5331047155fdb8fc579b80f81b80ce72e9bf5ded7ce190
+     also produces none.
 -->
 <embedded_functions><![CDATA[
 #include <sys/time.h>
@@ -65,6 +73,7 @@ struct arp_request_slot {
 struct arp_reply_slot {
 	uint8_t used;
 	uint8_t alerted;
+	uint8_t direct_seen;
 	unsigned int count;
 	double last_time;
 	double last_seen;
@@ -182,7 +191,7 @@ static inline struct arp_reply_slot *em_arp_reply_state( const struct arp_unsoli
 }
 
 /* Returns 1 once when one victim-directed tuple reaches the unsolicited-reply threshold. */
-static inline int em_arp_unsolicited_reply( double ar_op, const char *ar_sha, const char *ar_sip, const char *ar_tha, const char *ar_tip, const char *eth_dst, const void *utime ){
+static inline int em_arp_unsolicited_reply( double ar_op, const char *ar_sha, const char *ar_sip, const char *ar_tha, const char *ar_tip, const char *eth_src, const char *eth_dst, const void *utime ){
 	struct arp_unsolicited_key key;
 	double now;
 	int i, zero_mac, new_burst = 0;
@@ -199,7 +208,7 @@ static inline int em_arp_unsolicited_reply( double ar_op, const char *ar_sha, co
 	}
 	if( ar_op != 2.0 )
 		return 0;
-	if( ar_sha == NULL || ar_sip == NULL || ar_tha == NULL || ar_tip == NULL || eth_dst == NULL || utime == NULL )
+	if( ar_sha == NULL || ar_sip == NULL || ar_tha == NULL || ar_tip == NULL || eth_src == NULL || eth_dst == NULL || utime == NULL )
 		return 0;
 	now = em_arp_time_seconds( utime );
 	if( (((const unsigned char *) eth_dst)[0] & 1) != 0 )
@@ -227,11 +236,14 @@ static inline int em_arp_unsolicited_reply( double ar_op, const char *ar_sha, co
 	if( new_burst || now < state->last_time || now - state->last_time > arp_unsolicited_window_s ){
 		state->count = 1;
 		state->alerted = 0;
+		state->direct_seen = 0;
 	}else{
 		state->count++;
 	}
+	if( memcmp( ar_sha, eth_src, ARP_MAC_LEN ) == 0 )
+		state->direct_seen = 1;
 	state->last_time = now;
-	if( state->count == arp_unsolicited_min_replies && !state->alerted ){
+	if( state->count >= arp_unsolicited_min_replies && state->direct_seen && !state->alerted ){
 		state->alerted = 1;
 		return 1;
 	}
@@ -242,6 +254,6 @@ static inline int em_arp_unsolicited_reply( double ar_op, const char *ar_sha, co
 <property property_id="241" type_property="ATTACK"
      description="Repeated unsolicited victim-directed ARP replies (possible ARP cache poisoning)">
     <event description="Unsolicited victim-directed ARP reply burst"
-        boolean_expression="(((arp.ar_op == 1) || (arp.ar_op == 2)) &amp;&amp; (#em_arp_unsolicited_reply(arp.ar_op, arp.ar_sha, arp.ar_sip, arp.ar_tha, arp.ar_tip, ethernet.dst, meta.utime) == 1))"/>
+        boolean_expression="(((arp.ar_op == 1) || (arp.ar_op == 2)) &amp;&amp; (#em_arp_unsolicited_reply(arp.ar_op, arp.ar_sha, arp.ar_sip, arp.ar_tha, arp.ar_tip, ethernet.src, ethernet.dst, meta.utime) == 1))"/>
 </property>
 </beginning>

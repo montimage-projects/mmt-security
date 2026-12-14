@@ -32,8 +32,8 @@ def write(out, name, packets):
     print(name, len(packets))
 
 
-def arp_request(t, src_ip, dst_ip, src_mac=ATT_MAC):
-    return stamp(eth(src_mac) / ARP(op=1, hwsrc=src_mac, psrc=src_ip, hwdst="00:00:00:00:00:00", pdst=dst_ip), t)
+def arp_request(t, src_ip, dst_ip, src_mac=ATT_MAC, eth_dst="ff:ff:ff:ff:ff:ff"):
+    return stamp(eth(src_mac, eth_dst) / ARP(op=1, hwsrc=src_mac, psrc=src_ip, hwdst="00:00:00:00:00:00", pdst=dst_ip), t)
 
 
 def tcp_pkt(t, src, dst, sport, dport, flags, src_mac=ATT_MAC, dst_mac=VIC_MAC):
@@ -48,6 +48,9 @@ def arp_rows(out):
     benign = [arp_request(i * 0.01, scan, f"192.0.2.{i + 1}") for i in range(15)]
     benign += [arp_request(1.0 + i * 0.1, scan, "192.0.2.1") for i in range(5)]
     write(out, "242.arp_host_scan.benign.pcap", benign)
+
+    refresh = [arp_request(i * 0.01, scan, f"192.0.2.{i + 1}", eth_dst=VIC_MAC) for i in range(20)]
+    write(out, "242.arp_host_scan.unicast-refresh.benign.pcap", refresh)
 
 
 def horizontal_rows(out):
@@ -66,7 +69,11 @@ def horizontal_rows(out):
     write(out, "243.tcp_horizontal_scan.benign.pcap", benign)
 
 
-def handshake_rows(out, count, name):
+def tcp_payload(t, src, dst, sport, dport, payload, src_mac=ATT_MAC, dst_mac=SRV_MAC):
+    return stamp(eth(src_mac, dst_mac) / IP(src=src, dst=dst) / TCP(sport=sport, dport=dport, flags="PA", seq=1001) / Raw(payload), t)
+
+
+def service_connection_rows(count, client_payloads, close=True):
     client = "198.51.100.20"
     server = "203.0.113.20"
     packets = []
@@ -76,8 +83,28 @@ def handshake_rows(out, count, name):
         packets.append(tcp_pkt(base, client, server, sport, 8080, "S", ATT_MAC, SRV_MAC))
         packets.append(tcp_pkt(base + 0.001, server, client, 8080, sport, "SA", SRV_MAC, ATT_MAC))
         packets.append(tcp_pkt(base + 0.002, client, server, sport, 8080, "A", ATT_MAC, SRV_MAC))
-        packets.append(stamp(eth(ATT_MAC, SRV_MAC) / IP(src=client, dst=server) / TCP(sport=sport, dport=8080, flags="PA", seq=1001) / Raw(b"probe\n"), base + 0.003))
-    write(out, name, packets)
+        at = base + 0.003
+        for _ in range(client_payloads):
+            packets.append(tcp_payload(at, client, server, sport, 8080, b"probe\n", ATT_MAC, SRV_MAC))
+            packets.append(tcp_payload(at + 0.001, server, client, 8080, sport, b"ok\n", SRV_MAC, ATT_MAC))
+            at += 0.002
+        if close == "rst":
+            packets.append(tcp_pkt(at, server, client, 8080, sport, "RA", SRV_MAC, ATT_MAC))
+        elif close:
+            packets.append(tcp_pkt(at, client, server, sport, 8080, "FA", ATT_MAC, SRV_MAC))
+            packets.append(tcp_pkt(at + 0.001, server, client, 8080, sport, "FA", SRV_MAC, ATT_MAC))
+            packets.append(tcp_pkt(at + 0.002, client, server, sport, 8080, "A", ATT_MAC, SRV_MAC))
+    return packets
+
+
+def handshake_rows(out, count, name):
+    write(out, name, service_connection_rows(count, 1, close=True))
+
+
+def service_pattern_rows(out):
+    write(out, "244.tcp_service_scan.cyclic-plant.benign.pcap", service_connection_rows(30, 2, close=True))
+    write(out, "244.tcp_service_scan.one-packet-open.benign.pcap", service_connection_rows(30, 1, close=False))
+    write(out, "244.tcp_service_scan.one-packet-rst.benign.pcap", service_connection_rows(30, 1, close="rst"))
 
 
 def redirect_rows(out):
@@ -165,6 +192,7 @@ def main():
     horizontal_rows(out)
     handshake_rows(out, 30, "244.tcp_service_scan.attack.pcap")
     handshake_rows(out, 29, "244.tcp_service_scan.benign.pcap")
+    service_pattern_rows(out)
     redirect_rows(out)
     icmp_large_rows(out)
     null_rows(out)
