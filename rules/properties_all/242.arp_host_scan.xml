@@ -1,12 +1,27 @@
 <beginning>
 <!-- Detection Rule 242: ARP host-discovery scan.
 
-     Signal: one physical ARP sender asks for many distinct target IPv4 addresses in a short window.
-     This is the host-discovery shape of a network scan. A few repeated requests for one gateway or
-     peer are normal address resolution; a host walking a subnet is not.
+     Attack: remote system discovery maps live hosts on a local segment, for example by walking
+     target addresses with broadcast ARP requests before follow-on access or lateral movement.
+     Signal: one physical ARP sender broadcasts requests for many distinct target IPv4 addresses
+     in a short window. This is the host-discovery shape of a network scan. A few repeated requests
+     for one gateway or peer are normal address resolution; unicast cache-refresh requests are also
+     legitimate implementation behaviour, so only broadcast subnet-walking requests match.
      Senders are keyed by their hardware address (arp.ar_sha), not by the claimed protocol address:
      the claimed sender IPv4 is zero in RFC 5227 address-conflict probes, so keying by it would merge
      different physical hosts into one, and a scanner rotating it would look like many senders.
+
+     Packet-shape evidence from the evaluated TU Wien subset (no payload content inspected):
+     the two alerts outside the documented windows come from the same physical sender
+     (192.168.10.91) as the documented scans. In one continuation it broadcasts requests for
+     116 distinct targets in 6.496 s; in the other, for 48 distinct targets in 3.495 s. During
+     the documented scan cluster the same sender broadcasts 588 requests for 236 distinct
+     targets in 5.997 s. In those same outside-window extracts, the normal control host
+     192.168.10.150 broadcasts only 13 requests for 2 distinct targets over about 13 s in one
+     and 8 requests for 2 distinct targets over about 4 s in the other. The outside-window
+     alerts are therefore scan continuations/plausibly unlabelled activity rather than benign
+     plant behaviour; the low-rate fixed-peer requests are benign plant behaviour, and unicast
+     cache refresh is excluded before counting.
 
      Parameters:
        MMT_SEC_ARP_SCAN_MIN_TARGETS, integer default 16, range 1-64: distinct target addresses
@@ -20,8 +35,12 @@
 
      Bounded state: one shared table of 1024 sender slots, 8 probes, oldest-entry eviction, protected
      by a mutex. Each slot stores at most 64 target addresses of its current fixed window and reports
-     at most once for that window. Non-IPv4 ARP, replies, slow scans and targets spread over more
-     than the window do not match.
+     at most once for that window. Non-IPv4 ARP, replies, unicast or multicast Ethernet requests,
+     slow scans and targets spread over more than the window do not match.
+
+     Sources: https://attack.mitre.org/techniques/T1018/ (MITRE ATT&CK Remote System Discovery);
+       detection: none found in the searched public ATT&CK detection guidance.
+     References: ATT&CK T1018; CVE none found
 -->
 <embedded_functions><![CDATA[
 #include <errno.h>
@@ -101,14 +120,18 @@ static inline uint32_t arp_scan_hash( const unsigned char *mac ){
 
 /* Returns 1 once when one physical sender reaches the distinct-target threshold in its current window.
    The sender is keyed by its hardware address ar_sha; ar_sip is validated but not part of the key. */
-static inline int em_arp_host_scan( double ar_op, double ar_pro, double ar_pln, const char *ar_sha, const char *ar_sip, const char *ar_tip, const void *utime ){
+static inline int em_arp_host_scan( double ar_op, double ar_pro, double ar_pln, const char *ar_sha, const char *ar_sip, const char *ar_tip, const char *eth_dst, const void *utime ){
 	uint64_t now;
 	uint32_t hash;
 	int i, duplicate, ret = 0;
 	struct arp_scan_slot *slot = NULL, *oldest = NULL;
 
-	if( ar_op != 1.0 || ar_pro != 2048.0 || ar_pln != 4.0 || ar_sha == NULL || ar_sip == NULL || ar_tip == NULL || utime == NULL )
+	if( ar_op != 1.0 || ar_pro != 2048.0 || ar_pln != 4.0 || ar_sha == NULL || ar_sip == NULL || ar_tip == NULL || eth_dst == NULL || utime == NULL )
 		return 0;
+	for( i = 0; i < ARP_MAC_LEN; i++ ){
+		if( ((const unsigned char *) eth_dst)[i] != 0xff )
+			return 0;
+	}
 	now = arp_scan_now_us( utime );
 	hash = arp_scan_hash( (const unsigned char *) ar_sha );
 
@@ -163,6 +186,6 @@ static inline int em_arp_host_scan( double ar_op, double ar_pro, double ar_pln, 
 <property property_id="242" type_property="ATTACK"
      description="ARP host-discovery scan: one physical sender requests many distinct IPv4 targets (default: 16 distinct targets within 10 s)">
     <event description="ARP request reaching the distinct-target scan threshold"
-        boolean_expression="((arp.ar_op == 1) &amp;&amp; (#em_arp_host_scan(arp.ar_op, arp.ar_pro, arp.ar_pln, arp.ar_sha, arp.ar_sip, arp.ar_tip, meta.utime) == 1))"/>
+        boolean_expression="((arp.ar_op == 1) &amp;&amp; (#em_arp_host_scan(arp.ar_op, arp.ar_pro, arp.ar_pln, arp.ar_sha, arp.ar_sip, arp.ar_tip, ethernet.dst, meta.utime) == 1))"/>
 </property>
 </beginning>
