@@ -1,0 +1,575 @@
+<beginning>
+<!-- Detection Rule 250: oversized and bulk HTTP downloads.
+
+     Two independent signals over HTTP/1.x response bodies:
+
+     - Single response: one response to a request whose path starts with a
+       configured API prefix carries a body larger than the configured size
+       (abnormally large API answer, for example a dumped table or an
+       exfiltration payload).
+     - Cumulative volume: one IPv4 client downloads more than the configured
+       number of HTTP response-body bytes from one IPv4 server within a fixed
+       window, whatever the request paths (bulk scraping or exfiltration over
+       many ordinary-looking requests).
+
+     Implementation: mmt-security does not reassemble HTTP, so the rule parses
+     the captured TCP payload itself, bounded by tcp.payload_len. A segment
+     starting with an HTTP request line is the client direction; a segment
+     starting with a status line is the server direction. Each flow keeps a
+     bounded FIFO of its outstanding requests so pipelined responses match their
+     requests in order, and Content-Length (a bounded decimal) delimits bodies;
+     a response without Content-Length consumes the rest of the connection as
+     body. Only response-body bytes count toward both thresholds: request bytes
+     and TCP/IP headers never do. Per direction the first data sequence number
+     seen synchronizes retransmission tracking: bytes already seen are skipped
+     once, so a retransmitted body segment cannot inflate a response total or
+     the cumulative counter. A segmented body counts over all its captured
+     segments; a body only partially captured counts only what was seen.
+
+     Parameters:
+       MMT_SEC_HTTP_DL_API_PATHS, string default "/api/": comma-separated
+         request path prefixes (at most 8 of 63 bytes) whose responses the
+         single-response rule watches. An empty value disables that part; the
+         cumulative rule keeps running.
+       MMT_SEC_HTTP_DL_BODY_LIMIT, integer default 262144 (256 KiB), range
+         1-1073741824: counted body bytes above which one API-path response
+         alerts once.
+       MMT_SEC_HTTP_DL_CUM_LIMIT, integer default 1048576 (1 MiB), range
+         1-4294967295: cumulative response-body bytes above which one
+         client/server pair alerts once per window.
+       MMT_SEC_HTTP_DL_CUM_WINDOW_S, integer default 60, range 1-3600:
+         cumulative window in seconds.
+
+     The cumulative window is fixed from the first counted byte. A service that
+     legitimately serves large API responses or heavy clients can match; tune
+     the paths and thresholds for such a deployment.
+
+     Bounded state: one mutex protects two shared tables: 4096 flow slots and
+     1024 client/server pair slots, 8 probes, oldest-entry eviction. A full
+     request FIFO (16) evicts its oldest entry: later responses of that flow may
+     then be matched to the wrong request or skipped. Limits (evasion): IPv4
+     only; a request or status line not at the start of a segment is not seen
+     (fragmentation before a complete line, mid-capture start); bodies counted
+     stop at ABF-free bounds only by capture, so a body lost to capture is
+     undercounted; HTTPS is unreadable; IPv6 is not tracked.
+
+     Sources: https://attack.mitre.org/techniques/T1043/ (MITRE ATT&CK
+       Exfiltration Over C2 Channel), T1030 (Data Transfer Size Limits).
+     References: ATT&CK T1043, T1030; CVE none found
+-->
+<embedded_functions><![CDATA[
+#include <errno.h>
+#include <pthread.h>
+#include <sys/time.h>
+
+#define HLD_FLOW_SLOTS 4096
+#define HLD_PAIR_SLOTS 1024
+#define HLD_PROBES 8
+#define HLD_IPV4_LEN 4
+#define HLD_REQ_FIFO 16
+#define HLD_MAX_MSG 8
+#define HLD_MAX_PATHS 8
+#define HLD_PATH_LEN 64
+#define HLD_LINE_LIMIT 1088
+#define HLD_HEADER_LIMIT 8192
+#define HLD_CL_MAX (1u << 30)
+
+struct hld_flow {
+	uint8_t used;
+	uint8_t fifo_head, fifo_count;
+	uint8_t req_api[HLD_REQ_FIFO]; /* nonzero: the request path matched a configured API prefix */
+	uint8_t cur_api;               /* the response being received matched an API path */
+	uint8_t cur_alerted;           /* the single-response alert already fired for it */
+	uint32_t cli_body_rem;
+	uint32_t srv_body_rem;         /* UINT32_MAX: body until connection close */
+	uint32_t cli_next_seq;
+	uint32_t srv_next_seq;
+	uint64_t cur_body;             /* counted body bytes of the response being received */
+	uint64_t last_seen_us;
+	unsigned char client[HLD_IPV4_LEN];
+	unsigned char server[HLD_IPV4_LEN];
+	uint16_t cport, sport;
+};
+
+struct hld_pair {
+	uint8_t used, alerted;
+	uint64_t bytes;
+	uint64_t window_start_us, last_seen_us;
+	unsigned char client[HLD_IPV4_LEN];
+	unsigned char server[HLD_IPV4_LEN];
+};
+
+static struct hld_flow hld_flows[HLD_FLOW_SLOTS];
+static struct hld_pair hld_pairs[HLD_PAIR_SLOTS];
+static pthread_mutex_t hld_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t hld_body_limit = 262144;
+static uint64_t hld_cum_limit = 1048576;
+static uint64_t hld_cum_window_us = 60ULL * 1000000ULL;
+static char hld_paths[HLD_MAX_PATHS][HLD_PATH_LEN];
+static unsigned char hld_path_len[HLD_MAX_PATHS];
+static unsigned int hld_path_count = 0;
+
+static int hld_parse( const char *str, unsigned long min, unsigned long max, unsigned long *value ){
+	const char *p;
+	char *end;
+	unsigned long v;
+	for( p = str; *p >= '0' && *p <= '9'; p++ )
+		;
+	if( p == str || *p != '\0' || ( str[0] == '0' && str[1] != '\0' ))
+		return 0;
+	errno = 0;
+	v = strtoul( str, &end, 10 );
+	if( errno != 0 || *end != '\0' || v < min || v > max )
+		return 0;
+	*value = v;
+	return 1;
+}
+
+static void hld_env_num( const char *name, unsigned long min, unsigned long max, unsigned long *value ){
+	const char *str = getenv( name );
+	if( str != NULL && !hld_parse( str, min, max, value ))
+		mmt_warn( "Rule 250: ignored %s=\"%s\": expected a decimal integer from %lu to %lu; using the default %lu",
+			name, str, min, max, *value );
+}
+
+static void hld_env_paths( void ){
+	const char *str = getenv( "MMT_SEC_HTTP_DL_API_PATHS" );
+	char buf[HLD_MAX_PATHS * HLD_PATH_LEN];
+	char *save = NULL, *tok;
+	unsigned int i, n;
+	if( str == NULL )
+		str = "/api/";
+	snprintf( buf, sizeof( buf ), "%s", str );
+	for( tok = strtok_r( buf, ",", &save );
+	     tok != NULL && hld_path_count < HLD_MAX_PATHS;
+	     tok = strtok_r( NULL, ",", &save ) ){
+		n = strlen( tok );
+		if( n == 0 || n >= HLD_PATH_LEN ){
+			mmt_warn( "Rule 250: ignored path prefix \"%s\": expected 1 to %d bytes", tok, HLD_PATH_LEN - 1 );
+			continue;
+		}
+		for( i = 0; i < hld_path_count; i++ )
+			if( hld_path_len[i] == n && memcmp( hld_paths[i], tok, n ) == 0 )
+				break;
+		if( i < hld_path_count )
+			continue;
+		memcpy( hld_paths[hld_path_count], tok, n );
+		hld_path_len[hld_path_count] = (unsigned char) n;
+		hld_path_count++;
+	}
+}
+
+void on_load(){
+	unsigned long body_limit = (unsigned long) hld_body_limit;
+	unsigned long cum_limit = (unsigned long) hld_cum_limit;
+	unsigned long window_s = hld_cum_window_us / 1000000;
+	hld_env_num( "MMT_SEC_HTTP_DL_BODY_LIMIT", 1, HLD_CL_MAX, &body_limit );
+	hld_env_num( "MMT_SEC_HTTP_DL_CUM_LIMIT", 1, 4294967295UL, &cum_limit );
+	hld_env_num( "MMT_SEC_HTTP_DL_CUM_WINDOW_S", 1, 3600, &window_s );
+	hld_body_limit = (uint64_t) body_limit;
+	hld_cum_limit = (uint64_t) cum_limit;
+	hld_cum_window_us = (uint64_t) window_s * 1000000;
+	hld_env_paths();
+}
+
+void on_unload(){
+}
+
+static inline uint64_t hld_now_us( const void *utime ){
+	const struct timeval *tv = (const struct timeval *) utime;
+	if( tv == NULL )
+		return 0;
+	return (uint64_t) tv->tv_sec * 1000000ULL + (uint64_t) tv->tv_usec;
+}
+
+static inline uint32_t hld_mix( uint32_t h ){
+	h ^= h >> 16;
+	h *= 0x85ebca6bu;
+	h ^= h >> 13;
+	h *= 0xc2b2ae35u;
+	h ^= h >> 16;
+	return h;
+}
+
+static inline uint32_t hld_flow_hash( const char *client, const char *server, uint16_t cport, uint16_t sport ){
+	uint32_t h = 2166136261u;
+	int i;
+	for( i = 0; i < HLD_IPV4_LEN; i++ ){
+		h = ( h ^ ((const unsigned char *) client)[i] ) * 16777619u;
+		h = ( h ^ ((const unsigned char *) server)[i] ) * 16777619u;
+	}
+	h = ( h ^ cport ) * 16777619u;
+	h = ( h ^ sport ) * 16777619u;
+	return hld_mix( h );
+}
+
+static inline int hld_flow_match( const struct hld_flow *flow, const char *client, const char *server, uint16_t cport, uint16_t sport ){
+	return memcmp( flow->client, client, HLD_IPV4_LEN ) == 0
+		&& memcmp( flow->server, server, HLD_IPV4_LEN ) == 0
+		&& flow->cport == cport
+		&& flow->sport == sport;
+}
+
+static inline struct hld_flow *hld_flow_find( const char *client, const char *server, uint16_t cport, uint16_t sport ){
+	uint32_t hash = hld_flow_hash( client, server, cport, sport );
+	int i;
+	for( i = 0; i < HLD_PROBES; i++ ){
+		struct hld_flow *cand = &hld_flows[ (hash + i) % HLD_FLOW_SLOTS ];
+		if( cand->used && hld_flow_match( cand, client, server, cport, sport ) )
+			return cand;
+	}
+	return NULL;
+}
+
+static inline struct hld_flow *hld_flow_add( const char *client, const char *server, uint16_t cport, uint16_t sport, uint64_t now ){
+	uint32_t hash = hld_flow_hash( client, server, cport, sport );
+	int i;
+	struct hld_flow *oldest = NULL;
+	for( i = 0; i < HLD_PROBES; i++ ){
+		struct hld_flow *cand = &hld_flows[ (hash + i) % HLD_FLOW_SLOTS ];
+		if( cand->used && hld_flow_match( cand, client, server, cport, sport ) ){
+			cand->last_seen_us = now;
+			return cand;
+		}
+		if( oldest == NULL || !cand->used || ( oldest->used && cand->last_seen_us < oldest->last_seen_us ) )
+			oldest = cand;
+	}
+	if( oldest == NULL )
+		return NULL;
+	memset( oldest, 0, sizeof( *oldest ) );
+	oldest->used = 1;
+	memcpy( oldest->client, client, HLD_IPV4_LEN );
+	memcpy( oldest->server, server, HLD_IPV4_LEN );
+	oldest->cport = cport;
+	oldest->sport = sport;
+	oldest->last_seen_us = now;
+	return oldest;
+}
+
+static inline int hld_is_api_path( const unsigned char *path, size_t path_len ){
+	unsigned int i;
+	for( i = 0; i < hld_path_count; i++ )
+		if( path_len >= hld_path_len[i] && memcmp( path, hld_paths[i], hld_path_len[i] ) == 0 )
+			return 1;
+	return 0;
+}
+
+static inline long hld_header_end( const unsigned char *p, size_t off, size_t len ){
+	size_t i, bound = len - off > HLD_HEADER_LIMIT ? off + HLD_HEADER_LIMIT : len;
+	for( i = off; i + 1 < bound; i++ ){
+		if( p[i] == '\n' && p[i + 1] == '\n' )
+			return (long) ( i + 2 );
+		if( i + 3 < bound && p[i] == '\r' && p[i + 1] == '\n' && p[i + 2] == '\r' && p[i + 3] == '\n' )
+			return (long) ( i + 4 );
+	}
+	return -1;
+}
+
+static inline long hld_content_length( const unsigned char *p, size_t off, size_t end ){
+	static const char name[] = "content-length:";
+	size_t i = off, j;
+	uint64_t v;
+	while( i + sizeof( name ) - 1 < end ){
+		for( j = 0; j < sizeof( name ) - 1; j++ ){
+			unsigned char c = p[i + j];
+			if( c >= 'A' && c <= 'Z' )
+				c += 'a' - 'A';
+			if( c != (unsigned char) name[j] )
+				break;
+		}
+		if( j == sizeof( name ) - 1 ){
+			i += j;
+			while( i < end && ( p[i] == ' ' || p[i] == '\t' ) )
+				i++;
+			v = 0;
+			if( i >= end || p[i] < '0' || p[i] > '9' )
+				return -1;
+			while( i < end && p[i] >= '0' && p[i] <= '9' ){
+				v = v * 10 + (unsigned) ( p[i] - '0' );
+				if( v > HLD_CL_MAX )
+					v = HLD_CL_MAX;
+				i++;
+			}
+			return (long) v;
+		}
+		while( i < end && p[i] != '\n' )
+			i++;
+		if( i < end )
+			i++;
+	}
+	return -1;
+}
+
+static inline long hld_request_line( const unsigned char *p, size_t off, size_t len, size_t *path_off, size_t *path_len ){
+	size_t i = off, end, m;
+	if( len - off > HLD_LINE_LIMIT )
+		end = off + HLD_LINE_LIMIT;
+	else
+		end = len;
+	for( m = i; i < end && i - m < 16 && ( ( p[i] >= 'A' && p[i] <= 'Z' ) || p[i] == '-' ); i++ )
+		;
+	if( i == m || i >= end || p[i] != ' ' )
+		return -1;
+	i++;
+	m = i;
+	while( i < end && p[i] != ' ' && p[i] != '\r' && p[i] != '\n' )
+		i++;
+	if( i == m || i >= end || p[i] != ' ' )
+		return -1;
+	*path_off = m;
+	*path_len = i - m;
+	i++;
+	if( i + 5 > end || memcmp( p + i, "HTTP/", 5 ) != 0 )
+		return -1;
+	while( i < len && p[i] != '\n' )
+		i++;
+	return i < len ? (long) ( i + 1 ) : (long) len;
+}
+
+static inline long hld_status_line( const unsigned char *p, size_t off, size_t len, unsigned int *status ){
+	size_t i = off, end = len - off > HLD_LINE_LIMIT ? off + HLD_LINE_LIMIT : len;
+	if( i + 5 > end || memcmp( p + i, "HTTP/", 5 ) != 0 )
+		return -1;
+	i += 5;
+	while( i < end && p[i] != ' ' && p[i] != '\r' && p[i] != '\n' )
+		i++;
+	if( i >= end || p[i] != ' ' )
+		return -1;
+	i++;
+	while( i < end && p[i] == ' ' )
+		i++;
+	if( i + 3 > end || p[i] < '0' || p[i] > '9' || p[i + 1] < '0' || p[i + 1] > '9' || p[i + 2] < '0' || p[i + 2] > '9' )
+		return -1;
+	*status = (unsigned) ( p[i] - '0' ) * 100 + (unsigned) ( p[i + 1] - '0' ) * 10 + (unsigned) ( p[i + 2] - '0' );
+	while( i < len && p[i] != '\n' )
+		i++;
+	return i < len ? (long) ( i + 1 ) : (long) len;
+}
+
+/* Adds body_bytes to the cumulative counter of one client/server pair; returns
+ * 1 once per window when the cumulative limit is exceeded. */
+static inline int hld_count_bytes( const char *client, const char *server, uint64_t body_bytes, uint64_t now ){
+	uint32_t h = hld_flow_hash( client, server, 0, 0 );
+	int i, ret = 0;
+	struct hld_pair *slot = NULL, *oldest = NULL;
+	if( body_bytes == 0 )
+		return 0;
+	for( i = 0; i < HLD_PROBES; i++ ){
+		struct hld_pair *cand = &hld_pairs[ (h + i) % HLD_PAIR_SLOTS ];
+		if( cand->used && memcmp( cand->client, client, HLD_IPV4_LEN ) == 0
+				&& memcmp( cand->server, server, HLD_IPV4_LEN ) == 0 ){
+			slot = cand;
+			break;
+		}
+		if( oldest == NULL || !cand->used || ( oldest->used && cand->last_seen_us < oldest->last_seen_us ) )
+			oldest = cand;
+	}
+	if( slot == NULL ){
+		slot = oldest;
+		if( slot == NULL )
+			return 0;
+		memset( slot, 0, sizeof( *slot ) );
+		slot->used = 1;
+		memcpy( slot->client, client, HLD_IPV4_LEN );
+		memcpy( slot->server, server, HLD_IPV4_LEN );
+		slot->window_start_us = now;
+	}
+	slot->last_seen_us = now;
+	if( now < slot->window_start_us || now - slot->window_start_us > hld_cum_window_us ){
+		slot->window_start_us = now;
+		slot->bytes = 0;
+		slot->alerted = 0;
+	}
+	slot->bytes += body_bytes;
+	if( !slot->alerted && slot->bytes > hld_cum_limit ){
+		slot->alerted = 1;
+		ret = 1;
+	}
+	return ret;
+}
+
+/* Attributes body_bytes newly captured bytes of the response a flow is
+ * receiving: the per-response total (single-response rule) and the
+ * client/server cumulative counter. Returns 1 when either alerts. */
+static inline int hld_account_body( struct hld_flow *flow, uint64_t body_bytes, uint64_t now ){
+	int ret = 0;
+	if( body_bytes == 0 )
+		return 0;
+	flow->cur_body += body_bytes;
+	if( flow->cur_api && !flow->cur_alerted && flow->cur_body > hld_body_limit ){
+		flow->cur_alerted = 1;
+		ret = 1;
+	}
+	ret |= hld_count_bytes( (const char *) flow->client, (const char *) flow->server, body_bytes, now );
+	return ret;
+}
+
+/* Advances *seq over a just-captured data segment: skips retransmitted bytes
+ * once and consumes a pending body. Returns the remaining bounded data length,
+ * moves *data past the skipped bytes and stores the body bytes consumed. */
+static inline size_t hld_segment_data( const unsigned char **data, size_t len, uint32_t seq, uint32_t *next_seq, uint32_t *body_rem, uint32_t *body_taken ){
+	uint32_t skip;
+	*body_taken = 0;
+	if( *next_seq == 0 )
+		*next_seq = seq;
+	if( *next_seq > seq ){
+		skip = *next_seq - seq;
+		if( skip >= len ){
+			*data += len;
+			return 0;
+		}
+		*data += skip;
+		len -= skip;
+	}
+	if( seq + len > *next_seq )
+		*next_seq = seq + (uint32_t) len;
+	if( *body_rem > 0 ){
+		skip = *body_rem == UINT32_MAX ? (uint32_t) len : ( *body_rem < len ? *body_rem : (uint32_t) len );
+		if( *body_rem != UINT32_MAX )
+			*body_rem -= skip;
+		*body_taken = skip;
+		*data += skip;
+		len -= skip;
+	}
+	return len;
+}
+
+/* Client direction: enqueue the API flag of each complete request. */
+static inline void hld_client_data( struct hld_flow *flow, const unsigned char *p, size_t len, uint32_t seq ){
+	size_t dlen, path_off, path_len;
+	const unsigned char *d = p;
+	long line_end, hdr_end, cl;
+	int msg = 0;
+	uint8_t api;
+	uint32_t body_taken;
+	dlen = hld_segment_data( &d, len, seq, &flow->cli_next_seq, &flow->cli_body_rem, &body_taken );
+	while( dlen > 0 && msg++ < HLD_MAX_MSG ){
+		line_end = hld_request_line( d, 0, dlen, &path_off, &path_len );
+		if( line_end < 0 )
+			break;
+		hdr_end = hld_header_end( d, (size_t) line_end, dlen );
+		if( hdr_end < 0 )
+			break;
+		cl = hld_content_length( d, (size_t) line_end, (size_t) hdr_end );
+		api = (uint8_t) hld_is_api_path( d + path_off, path_len );
+		if( flow->fifo_count == HLD_REQ_FIFO ){
+			flow->fifo_head = (uint8_t) ( ( flow->fifo_head + 1 ) % HLD_REQ_FIFO );
+			flow->fifo_count--;
+		}
+		flow->req_api[ ( flow->fifo_head + flow->fifo_count ) % HLD_REQ_FIFO ] = api;
+		flow->fifo_count++;
+		if( cl < 0 )
+			cl = 0;
+		if( (size_t) cl > dlen - (size_t) hdr_end ){
+			flow->cli_body_rem = (uint32_t) cl - (uint32_t) ( dlen - (size_t) hdr_end );
+			break;
+		}
+		d += hdr_end + cl;
+		dlen -= (size_t) hdr_end + (size_t) cl;
+	}
+}
+
+/* Server direction: pop one queued request per complete response and count its
+ * captured body bytes toward the single-response and cumulative thresholds. */
+static inline int hld_server_data( struct hld_flow *flow, const unsigned char *p, size_t len, uint32_t seq, uint64_t now ){
+	size_t dlen, avail;
+	const unsigned char *d = p;
+	long line_end, hdr_end, cl;
+	int msg = 0, ret = 0;
+	unsigned int status;
+	uint8_t api;
+	uint32_t body_taken;
+	dlen = hld_segment_data( &d, len, seq, &flow->srv_next_seq, &flow->srv_body_rem, &body_taken );
+	if( body_taken > 0 )
+		ret |= hld_account_body( flow, body_taken, now );
+	while( dlen > 0 && msg++ < HLD_MAX_MSG ){
+		line_end = hld_status_line( d, 0, dlen, &status );
+		if( line_end < 0 )
+			break;
+		hdr_end = hld_header_end( d, (size_t) line_end, dlen );
+		if( hdr_end < 0 )
+			break;
+		cl = hld_content_length( d, (size_t) line_end, (size_t) hdr_end );
+		api = 0;
+		if( flow->fifo_count > 0 ){
+			api = flow->req_api[flow->fifo_head];
+			flow->fifo_head = (uint8_t) ( ( flow->fifo_head + 1 ) % HLD_REQ_FIFO );
+			flow->fifo_count--;
+		}
+		(void) status;
+		flow->cur_api = api;
+		flow->cur_body = 0;
+		flow->cur_alerted = 0;
+		/* body of this response; without Content-Length it runs to the close */
+		avail = dlen - (size_t) hdr_end;
+		if( cl < 0 ){
+			flow->srv_body_rem = UINT32_MAX;
+			ret |= hld_account_body( flow, avail, now );
+			break;
+		}
+		if( (size_t) cl > avail ){
+			flow->srv_body_rem = (uint32_t) cl - (uint32_t) avail;
+			ret |= hld_account_body( flow, avail, now );
+			break;
+		}
+		ret |= hld_account_body( flow, (uint64_t) cl, now );
+		d += hdr_end + cl;
+		dlen -= (size_t) hdr_end + (size_t) cl;
+	}
+	return ret;
+}
+
+/* Returns 1 when this segment crosses the single-response body limit of an
+ * API-path response or the cumulative download limit of its client/server
+ * pair. */
+static inline int em_http_large_download( const char *ip_src, const char *ip_dst, double src_port, double dest_port, double seq_nb, const void *payload, double payload_len, const void *utime ){
+	uint64_t now;
+	uint16_t sport = (uint16_t) src_port;
+	uint16_t dport = (uint16_t) dest_port;
+	uint32_t seq = (uint32_t) seq_nb;
+	size_t len;
+	int ret = 0;
+	struct hld_flow *flow;
+
+	if( ip_src == NULL || ip_dst == NULL || utime == NULL || payload == NULL || payload_len <= 0.0 )
+		return 0;
+	len = (size_t) payload_len;
+	now = hld_now_us( utime );
+	pthread_mutex_lock( &hld_lock );
+
+	if( len >= 5 && memcmp( payload, "HTTP/", 5 ) == 0 ){
+		flow = hld_flow_find( ip_dst, ip_src, dport, sport );
+		if( flow != NULL )
+			ret = hld_server_data( flow, payload, len, seq, now );
+	}else{
+		flow = hld_flow_find( ip_src, ip_dst, sport, dport );
+		if( flow != NULL && flow->cli_body_rem > 0 ){
+			hld_client_data( flow, payload, len, seq );
+		}else{
+			struct hld_flow *rflow = flow == NULL ? hld_flow_find( ip_dst, ip_src, dport, sport ) : NULL;
+			if( flow == NULL && rflow != NULL && rflow->srv_body_rem > 0 )
+				ret = hld_server_data( rflow, payload, len, seq, now );
+			else if( flow != NULL )
+				hld_client_data( flow, payload, len, seq );
+			else{
+				size_t path_off, path_len;
+				if( hld_request_line( payload, 0, len, &path_off, &path_len ) >= 0 ){
+					flow = hld_flow_add( ip_src, ip_dst, sport, dport, now );
+					if( flow != NULL )
+						hld_client_data( flow, payload, len, seq );
+				}
+			}
+		}
+	}
+
+	pthread_mutex_unlock( &hld_lock );
+	return ret;
+}
+]]></embedded_functions>
+
+<property property_id="250" type_property="ATTACK"
+     description="Oversized or bulk HTTP download: one API response body above the configured size, or one IPv4 client downloading more than the configured bytes of HTTP response bodies from one server in the window">
+    <event description="HTTP response body bytes reaching the single-response or cumulative download threshold"
+        boolean_expression="((ip.version == 4) &amp;&amp; (#em_http_large_download(ip.src, ip.dst, tcp.src_port, tcp.dest_port, tcp.seq_nb, tcp.p_payload, tcp.payload_len, meta.utime) == 1))"/>
+</property>
+</beginning>
