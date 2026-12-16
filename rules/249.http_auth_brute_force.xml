@@ -11,21 +11,24 @@
        attempts to stay under rate alarms).
 
      Implementation: mmt-security does not reassemble HTTP, so the rule parses the
-     captured TCP payload itself, bounded by tcp.payload_len. A segment starting
-     with an HTTP request line ("METHOD SP path SP HTTP/") is the client
-     direction of its connection; a segment starting with a status line
-     ("HTTP/... SP digit digit digit") is the server direction. Each flow keeps a
-     bounded FIFO of its outstanding requests, so HTTP/1.1 pipelined responses
+     captured TCP payload itself, bounded by tcp.payload_len. A segment that
+     starts an unknown connection is accepted only when it parses as an HTTP
+     request line ("METHOD SP path SP HTTP/"), which fixes the client and
+     server directions of the flow. Each flow keeps a bounded FIFO of its
+     outstanding requests, so HTTP/1.1 pipelined responses
      are matched to their requests in order; a response with an empty queue is
      ignored. Content-Length (a bounded decimal) skips request and response
      bodies, so several pipelined messages in one segment stay aligned; a message
      whose header terminator or body is not fully captured pauses the direction,
      and a response without Content-Length consumes the rest of the connection as
-     body, as delimited-by-close HTTP/1.x does. Per direction, the first data
-     sequence number seen synchronizes retransmission tracking: bytes already seen
-     are skipped once, so a captured retransmission cannot count a request or a
-     failure twice. A segment that does not start with a line is body only when a
-     body is pending on its direction.
+     body, as delimited-by-close HTTP/1.x does. Informational 1xx responses are
+     bodyless and non-final: they neither consume a queued request nor start a
+     close-delimited body; the final no-body statuses 204 and 304 consume one but
+     carry no body either. Per direction, the first data sequence number seen
+     synchronizes retransmission tracking: bytes already seen are skipped once,
+     including when a retransmission overlaps bytes past them, so a captured
+     retransmission cannot count a request or a failure twice. Once a connection
+     is known, its 4-tuple alone selects the client or server direction.
 
      Only responses matched to requests whose path starts with a configured
      prefix count, so ordinary 401s on other paths and failed logins over
@@ -421,7 +424,7 @@ static inline int abf_count_failure( const char *client, const char *server, uin
  * bytes once and consumes a pending body. Returns the remaining bounded data
  * length and moves *data past the skipped bytes. */
 static inline size_t abf_segment_data( const unsigned char **data, size_t len, uint32_t seq, uint32_t *next_seq, uint32_t *body_rem ){
-	uint32_t skip;
+	uint32_t skip, end_seq = seq + (uint32_t) len;
 	if( *next_seq == 0 )
 		*next_seq = seq;
 	if( *next_seq > seq ){
@@ -433,8 +436,8 @@ static inline size_t abf_segment_data( const unsigned char **data, size_t len, u
 		*data += skip;
 		len -= skip;
 	}
-	if( seq + len > *next_seq )
-		*next_seq = seq + (uint32_t) len;
+	if( end_seq > *next_seq )
+		*next_seq = end_seq;
 	if( *body_rem > 0 ){
 		skip = *body_rem == UINT32_MAX ? (uint32_t) len : ( *body_rem < len ? *body_rem : (uint32_t) len );
 		if( *body_rem != UINT32_MAX )
@@ -498,6 +501,13 @@ static inline int abf_server_data( struct abf_flow *flow, const unsigned char *p
 		if( hdr_end < 0 )
 			break;
 		cl = abf_content_length( d, (size_t) line_end, (size_t) hdr_end );
+		/* 1xx is informational, not the final response of its request;
+		 * 204 and 304 are final but never carry a body. */
+		if( status >= 100 && status < 200 ){
+			d += hdr_end;
+			dlen -= (size_t) hdr_end;
+			continue;
+		}
 		auth = 0;
 		if( flow->fifo_count > 0 ){
 			auth = flow->req_auth[flow->fifo_head];
@@ -506,6 +516,11 @@ static inline int abf_server_data( struct abf_flow *flow, const unsigned char *p
 		}
 		if( ( status == 401 || status == 403 ) && auth )
 			ret |= abf_count_failure( (const char *) flow->client, (const char *) flow->server, now );
+		if( status == 204 || status == 304 ){
+			d += hdr_end;
+			dlen -= (size_t) hdr_end;
+			continue;
+		}
 		/* body of this response; without Content-Length it runs to the close */
 		if( cl < 0 ){
 			flow->srv_body_rem = UINT32_MAX;
@@ -538,28 +553,22 @@ static inline int em_http_auth_brute_force( const char *ip_src, const char *ip_d
 	now = abf_now_us( utime );
 	pthread_mutex_lock( &abf_lock );
 
-	if( len >= 5 && memcmp( payload, "HTTP/", 5 ) == 0 ){
-		flow = abf_flow_find( ip_dst, ip_src, dport, sport );
-		if( flow != NULL )
-			ret = abf_server_data( flow, payload, len, seq, now );
+	/* Once a flow exists its 4-tuple decides the direction: even a client
+	 * segment that happens to start with "HTTP/" is client data. Only an
+	 * unknown flow is classified by trying to parse a request line. */
+	flow = abf_flow_find( ip_src, ip_dst, sport, dport );
+	if( flow != NULL ){
+		abf_client_data( flow, payload, len, seq );
 	}else{
-		flow = abf_flow_find( ip_src, ip_dst, sport, dport );
-		if( flow != NULL && flow->cli_body_rem > 0 ){
-			abf_client_data( flow, payload, len, seq );
+		flow = abf_flow_find( ip_dst, ip_src, dport, sport );
+		if( flow != NULL ){
+			ret = abf_server_data( flow, payload, len, seq, now );
 		}else{
-			struct abf_flow *rflow = flow == NULL ? abf_flow_find( ip_dst, ip_src, dport, sport ) : NULL;
-			if( flow == NULL && rflow != NULL && rflow->srv_body_rem > 0 )
-				ret = abf_server_data( rflow, payload, len, seq, now );
-			else if( flow != NULL )
-				abf_client_data( flow, payload, len, seq );
-			else{
-				/* unknown segment: accept it as a request only if it parses as one */
-				size_t path_off, path_len;
-				if( abf_request_line( payload, 0, len, &path_off, &path_len ) >= 0 ){
-					flow = abf_flow_add( ip_src, ip_dst, sport, dport, now );
-					if( flow != NULL )
-						abf_client_data( flow, payload, len, seq );
-				}
+			size_t path_off, path_len;
+			if( abf_request_line( payload, 0, len, &path_off, &path_len ) >= 0 ){
+				flow = abf_flow_add( ip_src, ip_dst, sport, dport, now );
+				if( flow != NULL )
+					abf_client_data( flow, payload, len, seq );
 			}
 		}
 	}

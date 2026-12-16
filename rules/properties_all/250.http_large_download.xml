@@ -14,17 +14,24 @@
 
      Implementation: mmt-security does not reassemble HTTP, so the rule parses
      the captured TCP payload itself, bounded by tcp.payload_len. A segment
-     starting with an HTTP request line is the client direction; a segment
-     starting with a status line is the server direction. Each flow keeps a
-     bounded FIFO of its outstanding requests so pipelined responses match their
-     requests in order, and Content-Length (a bounded decimal) delimits bodies;
-     a response without Content-Length consumes the rest of the connection as
-     body. Only response-body bytes count toward both thresholds: request bytes
-     and TCP/IP headers never do. Per direction the first data sequence number
-     seen synchronizes retransmission tracking: bytes already seen are skipped
-     once, so a retransmitted body segment cannot inflate a response total or
-     the cumulative counter. A segmented body counts over all its captured
-     segments; a body only partially captured counts only what was seen.
+     that starts an unknown connection is accepted only when it parses as an
+     HTTP request line, which fixes the client and server directions of the
+     flow. Each flow keeps a bounded FIFO of its outstanding requests so
+     pipelined responses match their requests in order, and Content-Length (a
+     bounded decimal) delimits bodies; a response without Content-Length
+     consumes the rest of the connection as body. Informational 1xx responses
+     are bodyless and non-final: they neither consume a queued request nor
+     start a close-delimited body; the final no-body statuses 204 and 304
+     consume one but carry no body either. Only response-body bytes count
+     toward both thresholds: request bytes and TCP/IP headers never do. Per
+     direction the first data sequence number seen
+     synchronizes retransmission tracking: bytes already seen are skipped once,
+     including when a retransmission overlaps bytes past them, so a
+     retransmitted body segment cannot inflate a response total or the
+     cumulative counter. A segmented body counts over all its captured segments;
+     a body only partially captured counts only what was seen. Once a
+     connection is known, its 4-tuple alone selects the client or server
+     direction.
 
      Parameters:
        MMT_SEC_HTTP_DL_API_PATHS, string default "/api/": comma-separated
@@ -408,7 +415,7 @@ static inline int hld_account_body( struct hld_flow *flow, uint64_t body_bytes, 
  * once and consumes a pending body. Returns the remaining bounded data length,
  * moves *data past the skipped bytes and stores the body bytes consumed. */
 static inline size_t hld_segment_data( const unsigned char **data, size_t len, uint32_t seq, uint32_t *next_seq, uint32_t *body_rem, uint32_t *body_taken ){
-	uint32_t skip;
+	uint32_t skip, end_seq = seq + (uint32_t) len;
 	*body_taken = 0;
 	if( *next_seq == 0 )
 		*next_seq = seq;
@@ -421,8 +428,8 @@ static inline size_t hld_segment_data( const unsigned char **data, size_t len, u
 		*data += skip;
 		len -= skip;
 	}
-	if( seq + len > *next_seq )
-		*next_seq = seq + (uint32_t) len;
+	if( end_seq > *next_seq )
+		*next_seq = end_seq;
 	if( *body_rem > 0 ){
 		skip = *body_rem == UINT32_MAX ? (uint32_t) len : ( *body_rem < len ? *body_rem : (uint32_t) len );
 		if( *body_rem != UINT32_MAX )
@@ -490,16 +497,27 @@ static inline int hld_server_data( struct hld_flow *flow, const unsigned char *p
 		if( hdr_end < 0 )
 			break;
 		cl = hld_content_length( d, (size_t) line_end, (size_t) hdr_end );
+		/* 1xx is informational, not the final response of its request;
+		 * 204 and 304 are final but never carry a body. */
+		if( status >= 100 && status < 200 ){
+			d += hdr_end;
+			dlen -= (size_t) hdr_end;
+			continue;
+		}
 		api = 0;
 		if( flow->fifo_count > 0 ){
 			api = flow->req_api[flow->fifo_head];
 			flow->fifo_head = (uint8_t) ( ( flow->fifo_head + 1 ) % HLD_REQ_FIFO );
 			flow->fifo_count--;
 		}
-		(void) status;
 		flow->cur_api = api;
 		flow->cur_body = 0;
 		flow->cur_alerted = 0;
+		if( status == 204 || status == 304 ){
+			d += hdr_end;
+			dlen -= (size_t) hdr_end;
+			continue;
+		}
 		/* body of this response; without Content-Length it runs to the close */
 		avail = dlen - (size_t) hdr_end;
 		if( cl < 0 ){
@@ -537,27 +555,22 @@ static inline int em_http_large_download( const char *ip_src, const char *ip_dst
 	now = hld_now_us( utime );
 	pthread_mutex_lock( &hld_lock );
 
-	if( len >= 5 && memcmp( payload, "HTTP/", 5 ) == 0 ){
-		flow = hld_flow_find( ip_dst, ip_src, dport, sport );
-		if( flow != NULL )
-			ret = hld_server_data( flow, payload, len, seq, now );
+	/* Once a flow exists its 4-tuple decides the direction: even a client
+	 * segment that happens to start with "HTTP/" is client data. Only an
+	 * unknown flow is classified by trying to parse a request line. */
+	flow = hld_flow_find( ip_src, ip_dst, sport, dport );
+	if( flow != NULL ){
+		hld_client_data( flow, payload, len, seq );
 	}else{
-		flow = hld_flow_find( ip_src, ip_dst, sport, dport );
-		if( flow != NULL && flow->cli_body_rem > 0 ){
-			hld_client_data( flow, payload, len, seq );
+		flow = hld_flow_find( ip_dst, ip_src, dport, sport );
+		if( flow != NULL ){
+			ret = hld_server_data( flow, payload, len, seq, now );
 		}else{
-			struct hld_flow *rflow = flow == NULL ? hld_flow_find( ip_dst, ip_src, dport, sport ) : NULL;
-			if( flow == NULL && rflow != NULL && rflow->srv_body_rem > 0 )
-				ret = hld_server_data( rflow, payload, len, seq, now );
-			else if( flow != NULL )
-				hld_client_data( flow, payload, len, seq );
-			else{
-				size_t path_off, path_len;
-				if( hld_request_line( payload, 0, len, &path_off, &path_len ) >= 0 ){
-					flow = hld_flow_add( ip_src, ip_dst, sport, dport, now );
-					if( flow != NULL )
-						hld_client_data( flow, payload, len, seq );
-				}
+			size_t path_off, path_len;
+			if( hld_request_line( payload, 0, len, &path_off, &path_len ) >= 0 ){
+				flow = hld_flow_add( ip_src, ip_dst, sport, dport, now );
+				if( flow != NULL )
+					hld_client_data( flow, payload, len, seq );
 			}
 		}
 	}

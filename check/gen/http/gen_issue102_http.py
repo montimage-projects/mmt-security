@@ -18,6 +18,16 @@ Rule 249 (auth brute force, defaults: burst 20 failures/60 s, low-and-slow
 - 249.http_auth_brute_force.pipelined.attack.pcap: one connection pipelining 22
   auth-path and 22 non-auth requests, all answered 401; the in-order join
   counts only the 22 matched ones and fires once.
+- 249.http_auth_brute_force.overlap.benign.pcap: three real 401 responses with
+  an overlap-extending retransmission and a retransmitted tail, four requests
+  outstanding, burst limit lowered to 4: correct sequence tracking stays silent
+  where the old double-count reached the limit.
+- 249.http_auth_brute_force.interim.attack.pcap: three pipelined auth requests
+  answered 100 Continue then 401/204/401, burst limit lowered to 2: the 1xx is
+  non-final and the 204 bodyless, so exactly two failures count and it fires once.
+- 249.http_auth_brute_force.direction.attack.pcap: a POST body segment beginning
+  with "HTTP/" followed by another auth request, burst limit lowered to 2:
+  direction by the established 4-tuple queues both requests and two 401s fire once.
 
 Rule 250 (large download, defaults: single API body > 262144, cumulative >
 1048576 bytes/60 s, API prefix /api/):
@@ -31,6 +41,18 @@ Rule 250 (large download, defaults: single API body > 262144, cumulative >
   stays at its default, so only the cumulative signal fires.
 - 250.http_large_download.benign.pcap: four small downloads totaling about
   2400 bytes: silent.
+- 250.http_large_download.overlap.benign.pcap: one close-delimited /api/
+  response of 110 bytes with an overlap-extending retransmission and a
+  retransmitted tail, body limit lowered to 120: correct sequence tracking
+  stays silent where the old double-count reached 130.
+- 250.http_large_download.interim.attack.pcap: pipelined non-API then /api/
+  requests, the first answered 100 Continue before its small final response,
+  body limit lowered to 100: the later 120-byte API response is still matched
+  and fires once.
+- 250.http_large_download.direction.attack.pcap: a POST body segment beginning
+  with "HTTP/" followed by an /api/ request, body limit lowered to 100:
+  direction by the established 4-tuple queues both requests and the 120-byte
+  response fires once.
 """
 import sys
 from tcplib import Capture, CLIENT_MAC, SERVER_MAC
@@ -49,6 +71,45 @@ def resp(body=b"hello", status=b"HTTP/1.1 200 OK", headers=b"Content-Length: %d\
     if headers:
         out += headers % len(body) if b"%d" in headers else headers
     return out + b"\r\n" + body
+
+
+def offset_session(c, cli, srv, sport, dport, events):
+    """A session whose payload events are (direction, sequence offset, bytes).
+
+    Direction is 'c' or 's'; offsets are relative to the initial data sequence
+    numbers 1000 (client) and 5000 (server). Unlike Capture.session(), events
+    may overlap or go backwards, which is what a captured overlap-extending
+    retransmission looks like. ACK numbers use the highest end seen so far.
+    """
+    cseq, sseq = 1000, 5000
+    cend, send = cseq, sseq
+    e_c = Ether(src=CLIENT_MAC, dst=SERVER_MAC)
+    e_s = Ether(src=SERVER_MAC, dst=CLIENT_MAC)
+    ip_c = IP(src=cli, dst=srv, ttl=64)
+    ip_s = IP(src=srv, dst=cli, ttl=64)
+    c._add(e_c / ip_c / TCP(sport=sport, dport=dport, flags="S", seq=cseq - 1))
+    c._add(e_s / ip_s / TCP(sport=dport, dport=sport, flags="SA", seq=sseq - 1, ack=cseq))
+    c._add(e_c / ip_c / TCP(sport=sport, dport=dport, flags="A", seq=cseq, ack=sseq))
+    for direction, off, data in events:
+        if direction == "c":
+            seq = cseq + off
+            c._add(e_c / ip_c / TCP(sport=sport, dport=dport, flags="PA", seq=seq, ack=send) / Raw(data))
+            cend = max(cend, seq + len(data))
+            c._add(e_s / ip_s / TCP(sport=dport, dport=sport, flags="A", seq=send, ack=cend))
+        else:
+            seq = sseq + off
+            c._add(e_s / ip_s / TCP(sport=dport, dport=sport, flags="PA", seq=seq, ack=cend) / Raw(data))
+            send = max(send, seq + len(data))
+            c._add(e_c / ip_c / TCP(sport=sport, dport=dport, flags="A", seq=cseq, ack=send))
+    c._add(e_c / ip_c / TCP(sport=sport, dport=dport, flags="FA", seq=cend, ack=send))
+    c._add(e_s / ip_s / TCP(sport=dport, dport=sport, flags="FA", seq=send, ack=cend + 1))
+    c._add(e_c / ip_c / TCP(sport=sport, dport=dport, flags="A", seq=cend + 1, ack=send + 1))
+    c.t += 0.1
+
+
+def post_without_body(path, body_len, host="lab.example"):
+    return (b"POST " + path.encode() + b" HTTP/1.1\r\nHost: " + host.encode() +
+            b"\r\nUser-Agent: curl/8.5.0\r\nContent-Length: %d\r\n\r\n" % body_len)
 
 
 def big_session(c, cli, srv, sport, dport, request, status, cl, body, mss=1400, dup_chunk=None):
@@ -130,6 +191,57 @@ for off in range(0, 44, 8):
 c.session(CLI, SRV, 47000, 80, exchanges)
 c.write(sys.argv[1] + "/249.http_auth_brute_force.pipelined.attack.pcap")
 
+# ------------------------------------------------------------- 249 overlap retransmission
+# Runs with MMT_SEC_HTTP_AUTH_BURST_LIMIT=4. Four pipelined auth requests are
+# outstanding while the server stream carries three 401 responses. The second
+# server segment overlaps one response and extends with the next one; the last
+# segment retransmits that tail. Correct sequence tracking counts 3 failures
+# (silent); the old post-skip end update parsed the tail again, matched the
+# fourth queued request, counted a fourth failure and alerted.
+c = Capture(1701301000.0)
+rs = [resp(status=b"HTTP/1.1 401 Unauthorized") for _ in range(3)]
+rlen = len(rs[0])
+if len(rs[1]) != rlen or len(rs[2]) != rlen:
+    raise ValueError("overlap regression needs equal-length responses")
+offset_session(c, CLI, SRV, 47010, 80, [
+    ("c", 0, b"".join(req("/login") for _ in range(4))),
+    ("s", 0, rs[0] + rs[1]),
+    ("s", rlen, rs[1] + rs[2]),
+    ("s", 2 * rlen, rs[2]),
+])
+c.write(sys.argv[1] + "/249.http_auth_brute_force.overlap.benign.pcap")
+
+# ------------------------------------------------------------- 249 interim/no-body responses
+# Runs with MMT_SEC_HTTP_AUTH_BURST_LIMIT=2. Three pipelined auth requests get
+# 100 Continue, then their final 401/204/401 responses. The 100 is neither a
+# final response nor close-delimited, and the 204 has no body, so exactly two
+# failures count and the rule fires once.
+c = Capture(1701302000.0)
+r100 = b"HTTP/1.1 100 Continue\r\nServer: nginx\r\n\r\n"
+r401 = resp(status=b"HTTP/1.1 401 Unauthorized")
+r204 = resp(body=b"", status=b"HTTP/1.1 204 No Content", headers=b"")
+c.session(CLI, SRV, 47020, 80, [
+    ("c", b"".join(req("/login") for _ in range(3))),
+    ("s", r100 + r401 + r204 + r401),
+])
+c.write(sys.argv[1] + "/249.http_auth_brute_force.interim.attack.pcap")
+
+# ------------------------------------------------------------- 249 direction by 4-tuple
+# Runs with MMT_SEC_HTTP_AUTH_BURST_LIMIT=2. A POST body segment starts with
+# the bytes "HTTP/". It is nevertheless client data: the fixed parser consumes
+# it, parses the following GET and joins both 401s. Choosing direction by the
+# payload prefix dropped the body segment and swallowed the GET as leftover
+# POST body, so only one request was queued and no alert fired.
+c = Capture(1701303000.0)
+dir_body = b"HTTP/1.1 body bytes"
+c.session(CLI, SRV, 47030, 80, [
+    ("c", post_without_body("/login", len(dir_body))),
+    ("c", dir_body),
+    ("c", req("/login")),
+    ("s", r401 + r401),
+])
+c.write(sys.argv[1] + "/249.http_auth_brute_force.direction.attack.pcap")
+
 # ------------------------------------------------------------- 250 single
 # 263000 bytes, above the default 262144, in ~188 segments; chunk 20 is sent
 # twice so the retransmission is captured.
@@ -157,5 +269,57 @@ for i in range(4):
     c.session(CLI, SRV, 49100 + i, 80,
               [("c", req("/dl/readme%d.txt" % i)), ("s", resp(b"x" * (300 + i * 100)))])
 c.write(sys.argv[1] + "/250.http_large_download.benign.pcap")
+
+# ------------------------------------------------------------- 250 overlap retransmission
+# Runs with MMT_SEC_HTTP_DL_BODY_LIMIT=120. One close-delimited /api/ response
+# really carries 110 body bytes: 40, then 30 new bytes in an overlap-extending
+# retransmission (20 bytes overlap), then 40. The extra segment retransmits
+# the 20-byte tail. Correct tracking counts 110 bytes (silent); the old
+# post-skip end update counted that tail again and reached 130, a false alert.
+c = Capture(1701601000.0)
+head = b"HTTP/1.1 200 OK\r\nServer: nginx\r\n\r\n"
+stream = head + b"O" * 110
+h = len(head)
+offset_session(c, CLI, SRV, 49110, 80, [
+    ("c", 0, req("/api/export-small")),
+    ("s", 0, stream[:h + 40]),
+    ("s", h + 20, stream[h + 20:h + 70]),
+    ("s", h + 50, stream[h + 50:h + 70]),
+    ("s", h + 70, stream[h + 70:]),
+])
+c.write(sys.argv[1] + "/250.http_large_download.overlap.benign.pcap")
+
+# ------------------------------------------------------------- 250 interim response
+# Runs with MMT_SEC_HTTP_DL_BODY_LIMIT=100. Two pipelined requests are first
+# non-API then /api/. The first response starts with a bodyless 100 Continue
+# without Content-Length. Its final small response must still pop the non-API
+# request, leaving the /api/ request for the 120-byte final response, which
+# alerts once. Treating the 100 as a close-delimited final response swallowed
+# the rest of the connection and hid the large response.
+c = Capture(1701602000.0)
+r100 = b"HTTP/1.1 100 Continue\r\nServer: nginx\r\n\r\n"
+c.session(CLI, SRV, 49120, 80, [
+    ("c", req("/dl/file.bin") + req("/api/export")),
+    ("s", r100 + resp(b"ok")),
+    ("s", resp(b"I" * 120)),
+])
+c.write(sys.argv[1] + "/250.http_large_download.interim.attack.pcap")
+
+# ------------------------------------------------------------- 250 direction by 4-tuple
+# Runs with MMT_SEC_HTTP_DL_BODY_LIMIT=100. The POST body starts with the
+# bytes "HTTP/" but is client data. The fixed parser consumes it, queues the
+# following /api/ GET and alerts on its 120-byte response. Payload-prefix
+# direction dropped the body segment, swallowed the GET as leftover POST body
+# and left only the non-API POST in the FIFO, so the large response did not
+# match the API-path rule.
+c = Capture(1701603000.0)
+dir_body = b"HTTP/1.1 body bytes"
+c.session(CLI, SRV, 49130, 80, [
+    ("c", post_without_body("/dl/upload", len(dir_body))),
+    ("c", dir_body),
+    ("c", req("/api/export")),
+    ("s", resp(b"ok") + resp(b"D" * 120)),
+])
+c.write(sys.argv[1] + "/250.http_large_download.direction.attack.pcap")
 
 print("ok")

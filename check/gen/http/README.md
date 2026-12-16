@@ -12,20 +12,26 @@ rebuilds the committed files byte for byte:
                                        # 97.http2_state_evasion, 97.http2_hpack_table_size_zero,
                                        # 98.http2_state_evasion, 98.http2_fuzzing_benign_json,
                                        # 97.98.http2_conn_table, 97.98.http2_tcp_flags
-    python3 gen_issue102_http.py ../../pcap  # 249.http_auth_brute_force.{burst,slow,benign,pipelined},
-                                           # 250.http_large_download.{single,cumulative,benign}
+    python3 gen_issue102_http.py ../../pcap  # 249.http_auth_brute_force: burst/slow/pipelined/interim/
+                                           # direction attacks, benign and overlap.benign;
+                                           # 250.http_large_download: single/cumulative/interim/
+                                           # direction attacks, benign and overlap.benign
 
 `gen_http1.py` and `gen_h2.py` come from fork PR #12, `gen_review.py` from the
 fixes of its two reviews. `gen_issue102_http.py` covers rules 249 and 250
 (issue #102): bursts and low-and-slow auth failures, an in-order pipelined
 request/response join over mixed auth and non-auth paths, a segmented API
-response over the single-body limit, and repeated bulk downloads over the
-cumulative limit. `250.http_large_download.cumulative.attack` runs with
+response over the single-body limit, repeated bulk downloads over the
+cumulative limit, and focused regressions for overlap-extending
+retransmissions, interim/no-body responses and direction chosen by the
+established 4-tuple. `250.http_large_download.cumulative.attack` runs with
 `MMT_SEC_HTTP_DL_CUM_LIMIT=8192` from its `check/pcap/*.env` file so the
-capture stays small while exercising the configurable limit; `big_session()`
-segments the response body at a fixed MSS and can send one chunk twice to pin
-retransmission handling. Each script comments every case: what it tests, and
-whether the rule must alert.
+capture stays small while exercising the configurable limit; the small
+regression captures likewise lower the rule-249 failure or rule-250 body limit
+through their `check/pcap/*.env` files. `big_session()` segments a response
+body at a fixed MSS and can send one chunk twice, while `offset_session()`
+gives every payload segment an explicit sequence offset for the overlap cases.
+Each script comments every case: what it tests, and whether the rule must alert.
 
 The expected files list only the alerts of the rules a capture tests, so
 `make check` ignores the alerts of the other rules on it.
