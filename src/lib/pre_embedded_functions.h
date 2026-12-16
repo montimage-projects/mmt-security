@@ -42,4 +42,18 @@ static inline int is_null( const void *proto_att ){
 static inline int is_empty( const void *proto_att ){
 	return (proto_att == NULL || ((char *)proto_att)[0] == '\0' );
 }
+
+/**
+ * `mmt_no_export( proto.att )` marks a proto.att internal to the rule:
+ * compile_rule keeps it in the rule-wide proto_atts, so the engine still
+ * resolves it into msg_values and the guards can read it, but leaves it out
+ * of the event's proto_atts_events. It is therefore neither required to be
+ * present for the event to be verified, nor serialized into the alert's
+ * attribute list. Wrap an argument - not a whole expression - so only the
+ * marked attributes are hidden, e.g.
+ *   `#em_scan( #mmt_no_export(tcp.p_payload), tcp.payload_len )`.
+ * At the C level it is the identity: the generated guard passes the resolved
+ * value straight through.
+ */
+#define mmt_no_export( x ) (x)
 #endif /* SRC_LIB_PRE_EMBEDDED_FUNCTIONS_H_ */

@@ -26,8 +26,11 @@
      is checked for a role-administration leading keyword. The scan is bounded by the payload
      length, reads big-endian message lengths, tolerates partial or misaligned payloads (an
      incomplete 'Q' is skipped), and never copies or exports query text - only the leading
-     keywords are compared internally. The rule is stateless apart from the allow-list parsed at
-     load.
+     keywords are compared internally, and SQL whitespace and comments (line comments and
+     nested block comments) may separate them. tcp.p_payload is wrapped in #mmt_no_export so the
+     raw payload feeds the scan through the guard's msg_values but is neither required present
+     nor serialized into the alert - only tcp.payload_len, a number, appears in the evidence. The
+     rule is stateless apart from the allow-list parsed at load.
 
      Rule logic: MMT_SEC_PG_ADMIN_ALLOWLIST is a comma-separated list of IPv4 addresses allowed to
      run role administration (at most 32 entries, whitespace trimmed, invalid entries ignored).
@@ -38,10 +41,11 @@
      ip.client_addr, tcp.src_port and tcp.dest_port.
 
      Look-alikes and evasions: migrations and ORM schema tooling that create roles alert unless
-     their host is in the allow-list. Only the leading keyword of each complete 'Q' message is
-     judged, so a role command hidden inside a multi-statement query after another leading
-     keyword, in an extended protocol Parse message, inside a function body, split across TCP
-     segments (an incomplete 'Q' in a segment is skipped), or over TLS is missed. IPv6 sources are
+     their host is in the allow-list. Only the first meaningful token of each complete 'Q'
+     message is judged, so a role command hidden inside a multi-statement query after another
+     leading keyword ('SELECT 1; CREATE ROLE ...'), in an extended protocol Parse message, inside
+     a function body, split across TCP segments (an incomplete 'Q' in a segment is skipped), or
+     over TLS is missed. IPv6 sources are
      not keyed (the rule uses the IPv4 ip.client_addr attribute). A capture that starts midstream
      can invert mmt-dpi's inferred client/server endpoints and test the wrong address.
 
@@ -50,6 +54,8 @@
      three alerts), attack plugin.254.role-admin-coalesced.attack (a benign SELECT and a CREATE
      ROLE as two complete 'Q' messages coalesced in one TCP segment from a non-admin source; the
      plugin exposes only the first query_keyword, only the payload scan sees the CREATE ROLE; one
+     alert), attack plugin.254.role-admin-comment.attack (a coalesced SELECT plus a CREATE ROLE
+     whose keywords are separated by tabs, CRLF, a line comment and a nested block comment; one
      alert), benign plugin.254.role-admin.benign (the same administration from the
      admin-allow-listed source plus ordinary CREATE TABLE/SELECT; no alert).
 -->
@@ -104,16 +110,70 @@ static inline int em_pg_admin_forbidden( const void *client_addr ){
 	return 1;
 }
 
-/* Returns 1 when the `used` bytes at p are an ASCII token boundary (not a
-   letter): the keyword ended before a non-keyword character. */
+/* Returns 1 when c is a keyword-ending punctuation boundary. */
 static inline int em_pg_kw_boundary( uint8_t c ){
 	return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ';' || c == '(' || c == '\0';
 }
 
+static inline int em_pg_is_sql_ws( uint8_t c ){
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v';
+}
+
+/* Skips SQL whitespace and comments at q[*off], bounded by qlen: PostgreSQL
+   line comments run `--` to newline and block comments `/* ... *` nest. An
+   unterminated block comment consumes the rest of the string. */
+static void em_pg_skip_junk( const uint8_t *q, uint32_t qlen, uint32_t *off ){
+	uint32_t o = *off, depth;
+
+	for( ;; ){
+		if( o < qlen && em_pg_is_sql_ws( q[o] ) ){
+			o++;
+			continue;
+		}
+		if( o + 1 < qlen && q[o] == '-' && q[o + 1] == '-' ){
+			o += 2;
+			while( o < qlen && q[o] != '\n' )
+				o++;
+			continue;
+		}
+		if( o + 1 < qlen && q[o] == '/' && q[o + 1] == '*' ){
+			o += 2;
+			depth = 1;
+			while( o + 1 < qlen && depth != 0 ){
+				if( q[o] == '/' && q[o + 1] == '*' ){
+					depth++;
+					o += 2;
+				}else if( q[o] == '*' && q[o + 1] == '/' ){
+					depth--;
+					o += 2;
+				}else
+					o++;
+			}
+			continue;
+		}
+		break;
+	}
+	*off = o;
+}
+
+/* Returns 1 when q[o] ends a keyword: end of string, a punctuation boundary,
+   whitespace or a comment start - i.e. the word is not part of a longer
+   identifier (an identifier character returns 0). */
+static int em_pg_kw_end( const uint8_t *q, uint32_t qlen, uint32_t o ){
+	if( o >= qlen )
+		return 1;
+	if( em_pg_kw_boundary( q[o] ) || em_pg_is_sql_ws( q[o] ) )
+		return 1;
+	if( q[o] == '-' && o + 1 < qlen && q[o + 1] == '-' )
+		return 1;
+	if( q[o] == '/' && o + 1 < qlen && q[o + 1] == '*' )
+		return 1;
+	return 0;
+}
+
 /* Case-insensitive ASCII match of the NUL-terminated word w at p[0..avail).
-   On a match *used receives the word length; requires the character after the
-   word to be a token boundary when strict is non-zero. */
-static inline int em_pg_ci_word( const uint8_t *p, uint32_t avail, const char *w, uint32_t *used, int strict ){
+   On a match *used receives the word length. */
+static inline int em_pg_ci_word( const uint8_t *p, uint32_t avail, const char *w, uint32_t *used ){
 	uint32_t i = 0;
 	while( w[i] != '\0' ){
 		uint8_t c;
@@ -126,37 +186,32 @@ static inline int em_pg_ci_word( const uint8_t *p, uint32_t avail, const char *w
 			return 0;
 		i++;
 	}
-	if( strict && (i >= avail || !em_pg_kw_boundary( p[i] )) )
-		return 0;
 	*used = i;
 	return 1;
 }
 
 /* Returns 1 when the leading keywords of the query text q[0..qlen) are a
    role-administration command: CREATE ROLE|USER, ALTER ROLE|USER or GRANT.
-   Only keywords are compared; query text is never copied or exported. */
+   SQL whitespace and comments (`--`, nested `/* *`) may separate the leading
+   keyword(s) from the tokens around them. Only keywords are compared; query
+   text is never copied or exported. */
 static int em_pg_role_admin_query( const uint8_t *q, uint32_t qlen ){
 	uint32_t off = 0, u;
-	int create_or_alter = 0;
 
-	while( off < qlen && (q[off] == ' ' || q[off] == '\t') )
-		off++;
-	if( em_pg_ci_word( q + off, qlen - off, "GRANT", &u, 1 ) )
+	em_pg_skip_junk( q, qlen, &off );
+	if( em_pg_ci_word( q + off, qlen - off, "GRANT", &u )
+	 && em_pg_kw_end( q, qlen, off + u ) )
 		return 1;
-	if( em_pg_ci_word( q + off, qlen - off, "CREATE", &u, 0 ) )
-		create_or_alter = 1;
-	else if( em_pg_ci_word( q + off, qlen - off, "ALTER", &u, 0 ) )
-		create_or_alter = 1;
-	if( !create_or_alter )
+	if( !em_pg_ci_word( q + off, qlen - off, "CREATE", &u )
+	 && !em_pg_ci_word( q + off, qlen - off, "ALTER", &u ) )
 		return 0;
-	/* the object keyword must follow after whitespace */
-	if( off + u >= qlen || (q[off + u] != ' ' && q[off + u] != '\t') )
+	if( !em_pg_kw_end( q, qlen, off + u ) )
 		return 0;
 	off += u;
-	while( off < qlen && (q[off] == ' ' || q[off] == '\t') )
-		off++;
-	return em_pg_ci_word( q + off, qlen - off, "ROLE", &u, 1 )
-	    || em_pg_ci_word( q + off, qlen - off, "USER", &u, 1 );
+	em_pg_skip_junk( q, qlen, &off );
+	return ( em_pg_ci_word( q + off, qlen - off, "ROLE", &u )
+	      || em_pg_ci_word( q + off, qlen - off, "USER", &u ) )
+	    && em_pg_kw_end( q, qlen, off + u );
 }
 
 /* Scans the TCP payload for every complete, length-consistent PostgreSQL
@@ -201,6 +256,6 @@ static int em_pg_role_admin_in_payload( const void *payload, double payload_len 
 <property property_id="254" type_property="ATTACK"
      description="PostgreSQL role administration (CREATE ROLE, ALTER ROLE, CREATE USER, ALTER USER, GRANT) from an IPv4 source outside MMT_SEC_PG_ADMIN_ALLOWLIST; an empty list alerts on every such command">
     <event description="Client-to-server role-administration command from a non-admin source"
-        boolean_expression="(((ip.src == ip.client_addr) &amp;&amp; (ip.src != ip.dst)) &amp;&amp; (((((((POSTGRESQL_EXAMPLE.query_keyword == 'CREATE ROLE') || (POSTGRESQL_EXAMPLE.query_keyword == 'ALTER ROLE')) || ((POSTGRESQL_EXAMPLE.query_keyword == 'CREATE USER') || (POSTGRESQL_EXAMPLE.query_keyword == 'ALTER USER'))) || (POSTGRESQL_EXAMPLE.query_keyword == 'GRANT')) || (#em_pg_role_admin_in_payload(tcp.p_payload, tcp.payload_len) == 1))) &amp;&amp; (#em_pg_admin_forbidden(ip.client_addr) == 1)))"/>
+        boolean_expression="(((ip.src == ip.client_addr) &amp;&amp; (ip.src != ip.dst)) &amp;&amp; (((((((POSTGRESQL_EXAMPLE.query_keyword == 'CREATE ROLE') || (POSTGRESQL_EXAMPLE.query_keyword == 'ALTER ROLE')) || ((POSTGRESQL_EXAMPLE.query_keyword == 'CREATE USER') || (POSTGRESQL_EXAMPLE.query_keyword == 'ALTER USER'))) || (POSTGRESQL_EXAMPLE.query_keyword == 'GRANT')) || (#em_pg_role_admin_in_payload(#mmt_no_export(tcp.p_payload), tcp.payload_len) == 1))) &amp;&amp; (#em_pg_admin_forbidden(ip.client_addr) == 1)))"/>
 </property>
 </beginning>

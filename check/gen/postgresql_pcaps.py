@@ -274,6 +274,23 @@ def attack_254_coalesced(path):
     emit(path, packets)
 
 
+def attack_254_comment(path):
+    """Like attack_254_coalesced but the role-admin query's leading keyword and
+    object keyword are separated by SQL whitespace and comments: a tab, a CRLF,
+    a `--` line comment and a nested `/* ... */` block comment. Only rule 254's
+    payload scan with comment-aware keyword skipping sees it: one alert."""
+    packets = []
+    f = Flow(packets, CLIENT_A, 48400, 0)
+    f.login(0.100)
+    sql = ("-- lead\r\n /* outer /* inner */ done */ CREATE\t-- mid\nROLE "
+           "/* tail */ u3 LOGIN")
+    f.csend(0.300, query("SELECT 1") + query(sql))
+    f.ssend(0.301, command_complete("SELECT 1"))
+    f.ssend(0.302, command_complete("CREATE ROLE"))
+    f.ssend(0.303, ready())
+    emit(path, packets)
+
+
 def benign_254(path):
     """The same role administration from the admin-allow-listed ADMIN source,
     plus CREATE TABLE/SELECT from CLIENT_A: no alert."""
@@ -305,6 +322,7 @@ def main():
     benign_253(out / "plugin.253.bulk-copy.benign.pcap")
     attack_254(out / "plugin.254.role-admin.attack.pcap")
     attack_254_coalesced(out / "plugin.254.role-admin-coalesced.attack.pcap")
+    attack_254_comment(out / "plugin.254.role-admin-comment.attack.pcap")
     benign_254(out / "plugin.254.role-admin.benign.pcap")
 
 
