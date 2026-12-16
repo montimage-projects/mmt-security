@@ -32,12 +32,24 @@
      consumes the rest of that direction as unparseable rather than
      resynchronizing by guessing. The same decoding skips request bodies, so
      chunked POST/PUT requests do not desynchronize the request stream.
-     Content-Length (a bounded decimal) delimits fixed bodies, and a
-     body-allowed response without Content-Length or chunked consumes the rest
-     of the connection as body. Informational 1xx responses are bodyless and
+     Content-Length delimits fixed bodies, and a body-allowed response
+     without Content-Length or chunked consumes the rest of the connection
+     as body. Its validation is strict: every Content-Length field of the
+     header block is checked case-insensitively, each value must be one or
+     more comma-separated decimal tokens with only optional surrounding
+     whitespace, and several tokens or fields are acceptable only when they
+     carry the same value. Trailing junk, empty tokens, conflicting values
+     and decimals beyond the supported maximum (1073741824, the same bound
+     as a chunk size) are malformed: the direction fails closed into the
+     unparseable state rather than resynchronizing on a guessed boundary.
+     Informational 1xx responses other than 101 are bodyless and
      non-final: they neither consume a queued request nor start a
-     close-delimited body; the final no-body statuses 204 and 304 consume one
-     but carry no body either. Only response-body bytes count
+     close-delimited body. Status 101 Switching Protocols is final for HTTP
+     framing: it consumes the matching queued request and upgrades the
+     connection, so after its header block both directions are opaque tunnel
+     bytes that count toward nothing and are never parsed as HTTP again (as
+     a 2xx answer to CONNECT does). The final no-body statuses 204 and 304
+     consume one queued request but carry no body either. Only response-body bytes count
      toward both thresholds: request bytes, chunk framing and TCP/IP headers
      never do. Per direction the first data sequence number seen
      synchronizes retransmission tracking: bytes already seen are skipped once,
@@ -69,7 +81,10 @@
      Bounded state: one mutex protects two shared tables: 4096 flow slots and
      1024 client/server pair slots, 8 probes, oldest-entry eviction. A full
      request FIFO (16) evicts its oldest entry: later responses of that flow may
-     then be matched to the wrong request or skipped. Limits (evasion): IPv4
+     then be matched to the wrong request or skipped. A segment carries at most
+     8 parsed messages per direction (HLD_MAX_MSG): messages past the cap in one
+     segment are dropped with the rest of that segment, which can misalign the
+     FIFO and lose the requests or responses of the flow. Limits (evasion): IPv4
      only; a request or status line not at the start of a segment is not seen
      (fragmentation before a complete line, mid-capture start); a header block
      split across segments loses the bytes already captured; bodies counted
@@ -309,10 +324,19 @@ static inline long hld_header_end( const unsigned char *p, size_t off, size_t le
 	return -1;
 }
 
+/* Strictly validates every Content-Length field of the header block
+ * p[off..end), case-insensitively: -1 when the header is absent, -2 when it is
+ * malformed or beyond the supported bound, else the decimal value. A field
+ * value is one or more comma-separated decimal tokens with only optional
+ * surrounding OWS; several tokens and several fields are acceptable only when
+ * they carry the same value. Trailing junk, empty tokens, non-decimal bytes,
+ * conflicting values and decimals above HLD_CL_MAX are malformed: callers must
+ * fail closed on -2 instead of resynchronizing on a guessed boundary. */
 static inline long hld_content_length( const unsigned char *p, size_t off, size_t end ){
 	static const char name[] = "content-length:";
-	size_t i = off, j;
-	uint64_t v;
+	size_t i = off, j, t, b;
+	uint64_t tok;
+	long ret = -1;
 	while( i + sizeof( name ) - 1 < end ){
 		for( j = 0; j < sizeof( name ) - 1; j++ ){
 			unsigned char c = p[i + j];
@@ -322,26 +346,42 @@ static inline long hld_content_length( const unsigned char *p, size_t off, size_
 				break;
 		}
 		if( j == sizeof( name ) - 1 ){
-			i += j;
-			while( i < end && ( p[i] == ' ' || p[i] == '\t' ) )
-				i++;
-			v = 0;
-			if( i >= end || p[i] < '0' || p[i] > '9' )
-				return -1;
-			while( i < end && p[i] >= '0' && p[i] <= '9' ){
-				v = v * 10 + (unsigned) ( p[i] - '0' );
-				if( v > HLD_CL_MAX )
-					v = HLD_CL_MAX;
-				i++;
+			/* the field value runs to the end of its line */
+			t = i + j;
+			for( b = t; b < end && p[b] != '\r' && p[b] != '\n'; b++ )
+				;
+			for( ;; ){
+				while( t < b && ( p[t] == ' ' || p[t] == '\t' ) )
+					t++;
+				if( t >= b || p[t] < '0' || p[t] > '9' )
+					return -2;
+				tok = 0;
+				do{
+					tok = tok * 10 + (unsigned) ( p[t] - '0' );
+					if( tok > HLD_CL_MAX )
+						return -2; /* beyond the supported maximum: fail closed */
+					t++;
+				}while( t < b && p[t] >= '0' && p[t] <= '9' );
+				while( t < b && ( p[t] == ' ' || p[t] == '\t' ) )
+					t++;
+				if( ret >= 0 && (uint64_t) ret != tok )
+					return -2; /* conflicting Content-Length values */
+				ret = (long) tok;
+				if( t < b ){
+					if( p[t] != ',' )
+						return -2; /* trailing junk */
+					t++;
+					continue;
+				}
+				break;
 			}
-			return (long) v;
 		}
 		while( i < end && p[i] != '\n' )
 			i++;
 		if( i < end )
 			i++;
 	}
-	return -1;
+	return ret;
 }
 
 /* Case-insensitive compare of n bytes. */
@@ -698,6 +738,14 @@ static inline void hld_client_data( struct hld_flow *flow, const unsigned char *
 			continue;
 		}
 		cl = hld_content_length( d, (size_t) line_end, (size_t) hdr_end );
+		if( cl == -2 ){
+			/* malformed or unsupported Content-Length: fail closed instead
+			 * of resynchronizing on a guessed boundary */
+			flow->cli_state = HLD_S_DEAD;
+			d += hdr_end;
+			dlen -= (size_t) hdr_end;
+			continue;
+		}
 		if( cl < 0 )
 			cl = 0;
 		avail = dlen - (size_t) hdr_end;
@@ -739,8 +787,9 @@ static inline int hld_server_data( struct hld_flow *flow, const unsigned char *p
 		hdr_end = hld_header_end( d, (size_t) line_end, dlen );
 		if( hdr_end < 0 )
 			break; /* headers not fully captured: the rest of the segment is lost */
-		/* 1xx is informational, not the final response of its request */
-		if( status >= 100 && status < 200 ){
+		/* 1xx other than 101 is informational, not the final response of its
+		 * request */
+		if( status >= 100 && status < 200 && status != 101 ){
 			d += hdr_end;
 			dlen -= (size_t) hdr_end;
 			continue;
@@ -750,6 +799,17 @@ static inline int hld_server_data( struct hld_flow *flow, const unsigned char *p
 			flags = flow->req_flags[flow->fifo_head];
 			flow->fifo_head = (uint8_t) ( ( flow->fifo_head + 1 ) % HLD_REQ_FIFO );
 			flow->fifo_count--;
+		}
+		/* 101 Switching Protocols is final for HTTP framing: the connection is
+		 * upgraded after its header block, so the rest of both directions is
+		 * opaque tunnel bytes that count toward nothing and must never be
+		 * parsed as HTTP again. */
+		if( status == 101 ){
+			flow->srv_state = HLD_S_TUNNEL;
+			flow->cli_state = HLD_S_TUNNEL;
+			d += hdr_end;
+			dlen -= (size_t) hdr_end;
+			continue;
 		}
 		flow->cur_api = flags & HLD_F_API;
 		flow->cur_body = 0;
@@ -783,6 +843,14 @@ static inline int hld_server_data( struct hld_flow *flow, const unsigned char *p
 		}
 		cl = hld_content_length( d, (size_t) line_end, (size_t) hdr_end );
 		avail = dlen - (size_t) hdr_end;
+		if( cl == -2 ){
+			/* malformed or unsupported Content-Length: fail closed instead
+			 * of resynchronizing on a guessed boundary */
+			flow->srv_state = HLD_S_DEAD;
+			d += hdr_end;
+			dlen -= (size_t) hdr_end;
+			continue;
+		}
 		if( cl < 0 ){
 			flow->srv_state = HLD_S_CLOSE; /* delimited by the close */
 			ret |= hld_account_body( flow, avail, now );

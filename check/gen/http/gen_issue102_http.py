@@ -72,6 +72,19 @@ Rule 250 (large download, defaults: single API body > 262144, cumulative >
   decoded body crosses the lowered limit, split across TCP segments and
   followed by another response: the rule fires once and the terminal chunk
   leaves the stream aligned for the next message.
+
+Combined regressions of both rules (expectations are empty):
+- 249_250.http_malformed_cl.benign.pcap: three queued /api/session requests; a
+  valid small 401 (one counted failure), then a 200 carrying the conflicting
+  Content-Length "5, 7" followed by bytes shaped like a further large 401
+  response to the third request. Strict Content-Length validation fails
+  closed so neither rule alerts; the old numeric-prefix parser skipped 5
+  bytes, parsed the forged response and reached both lowered thresholds.
+- 249_250.http_upgrade.benign.pcap: an /api/session Upgrade request answered
+  101 Switching Protocols, then upgraded-protocol bytes shaped like a large
+  401 response. The 101 is final for HTTP framing and the tunnel keeps the
+  forged bytes opaque, so neither rule alerts; the old interim-1xx handling
+  parsed the forged response and alerted on both rules.
 """
 import sys
 from tcplib import Capture, CLIENT_MAC, SERVER_MAC
@@ -435,5 +448,51 @@ c.session(CLI, SRV, 49160, 80, [
     ("s", resp(b"n" * 20)),
 ])
 c.write(sys.argv[1] + "/250.http_large_download.chunked.attack.pcap")
+
+# ------------------------------------------------------------- 249+250 malformed Content-Length
+# Runs with MMT_SEC_HTTP_AUTH_BURST_LIMIT=2 and MMT_SEC_HTTP_DL_BODY_LIMIT=100
+# (check/pcap/249_250.http_malformed_cl.benign.env: both variables on one line so
+# each is exported to the standalone).
+# Three /api/session requests are queued (the path matches both default
+# lists). The first valid 401 counts one failure, below the burst limit.
+# The second response is a 200 whose "Content-Length: 5, 7" carries two
+# conflicting decimals, followed by 5 junk bytes and bytes shaped like a
+# further large 401 response to the third queued request. Strict validation
+# of every Content-Length token fails the direction closed, so the forged
+# response is never parsed and neither rule alerts; the old numeric-prefix
+# parser read CL=5, skipped the 5 junk bytes, then parsed the forged 401,
+# reaching both lowered thresholds. Expected CSV: empty.
+c = Capture(1701306000.0)
+mal_head = (b"HTTP/1.1 200 OK\r\nServer: nginx\r\n"
+            b"Content-Length: 5, 7\r\n\r\n")
+forged401 = resp(b"F" * 200, status=b"HTTP/1.1 401 Unauthorized")
+c.session(CLI, SRV, 47060, 80, [
+    ("c", req("/api/session") + req("/api/session") + req("/api/session")),
+    ("s", resp(b"tiny!", status=b"HTTP/1.1 401 Unauthorized")
+     + mal_head + b"JUNK!" + forged401),
+])
+c.write(sys.argv[1] + "/249_250.http_malformed_cl.benign.pcap")
+
+# ------------------------------------------------------------- 249+250 upgrade tunnel
+# Runs with MMT_SEC_HTTP_AUTH_BURST_LIMIT=1 and MMT_SEC_HTTP_DL_BODY_LIMIT=100
+# (check/pcap/249_250.http_upgrade.benign.env). An /api/session Upgrade
+# request is answered 101 Switching Protocols, then the connection carries
+# upgraded-protocol bytes deliberately shaped like a large 401 response.
+# The 101 is final for HTTP framing: it pops the queued request and turns
+# both directions into an opaque tunnel, so the forged bytes are never
+# parsed as HTTP and neither rule alerts; the old interim-1xx handling left
+# the request queued and parsed the forged 401, reaching both lowered
+# thresholds. Expected CSV: empty.
+c = Capture(1701307000.0)
+up_req = (b"GET /api/session HTTP/1.1\r\nHost: lab.example\r\n"
+          b"User-Agent: curl/8.5.0\r\nAccept: */*\r\n"
+          b"Connection: upgrade\r\nUpgrade: labtunnel\r\n\r\n")
+r101 = (b"HTTP/1.1 101 Switching Protocols\r\nServer: nginx\r\n"
+        b"Connection: Upgrade\r\nUpgrade: labtunnel\r\n\r\n")
+c.session(CLI, SRV, 47070, 80, [
+    ("c", up_req),
+    ("s", r101 + forged401),
+])
+c.write(sys.argv[1] + "/249_250.http_upgrade.benign.pcap")
 
 print("ok")

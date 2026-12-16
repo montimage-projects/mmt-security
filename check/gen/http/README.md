@@ -16,7 +16,8 @@ rebuilds the committed files byte for byte:
                                            # direction/chunked/head attacks, benign and overlap.benign;
                                            # 250.http_large_download: single/cumulative/interim/
                                            # direction/chunked attacks, benign, overlap.benign,
-                                           # head.benign and chunked.benign
+                                           # head.benign and chunked.benign;
+                                           # 249_250: malformed_cl.benign and upgrade.benign
 
 `gen_http1.py` and `gen_h2.py` come from fork PR #12, `gen_review.py` from the
 fixes of its two reviews. `gen_issue102_http.py` covers rules 249 and 250
@@ -28,7 +29,15 @@ retransmissions, interim/no-body responses, direction chosen by the
 established 4-tuple, bodyless HEAD responses carrying Content-Length, and
 chunked keep-alive responses split across TCP segments (only decoded chunk
 data counts as rule-250 body bytes, and the terminal chunk resynchronizes the
-stream). `250.http_large_download.cumulative.attack` runs with
+stream). Two combined `249_250.*` benign captures cover both rules at once:
+`249_250.http_malformed_cl.benign` exercises strict Content-Length validation
+(a `200` with the conflicting `Content-Length: 5, 7` must fail the direction
+closed so the forged large `401` behind it is never parsed; the old
+numeric-prefix parser reached both lowered thresholds) and
+`249_250.http_upgrade.benign` exercises the 101 upgrade (the forged `401`
+bytes behind the `101` header block are opaque tunnel bytes; the old
+interim-1xx handling alerted on both rules). Both expect no alert.
+`250.http_large_download.cumulative.attack` runs with
 `MMT_SEC_HTTP_DL_CUM_LIMIT=8192` from its `check/pcap/*.env` file so the
 capture stays small while exercising the configurable limit; the small
 regression captures likewise lower the rule-249 failure or rule-250 body limit
