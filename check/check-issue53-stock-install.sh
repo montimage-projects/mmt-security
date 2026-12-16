@@ -5,8 +5,9 @@
 #
 # In a scratch copy of the tree, with MMT_DPI_PLUGINS_DIR pointing at a
 # scratch plugin directory:
-#   - without the Modbus/S7comm/MQTT plugins, `make` and `make install`
-#     succeed, print the one-line skip notice once, install only the stock
+#   - without the conditional protocol plugins (Modbus/S7comm/MQTT and
+#     PostgreSQL), `make` and `make install`
+#     succeed, print the one-line skip notices once, install only the stock
 #     rules, and a repeated `make` rebuilds nothing;
 #   - when the three plugins are available, exposing them without cleaning
 #     makes the next stock `make` compile rules 233-240, `make install`
@@ -63,13 +64,14 @@ find "$B" -name "*.o" -delete
 rm -f "$B"/mmt_sec_standalone "$B"/mmt_sec_server "$B"/compile_rule \
 	"$B"/rule_info "$B"/rules/*.so "$B"/.build-flavor
 
-# Start from the effective plugin directory without the three protocol
-# plugins. SDK plugins, libmmt_tcpip.so first, stay constant across both legs.
+# Start from the effective plugin directory without the conditional protocol
+# plugins (the three issue53 ones and the issue103 PostgreSQL one). SDK
+# plugins, libmmt_tcpip.so first, stay constant across both legs.
 shopt -s nullglob
 for f in "$PLUGIN_DIR"/*.so; do
 	base=${f##*/}
 	case $base in
-	mmtp_modbus_example.so|mmtp_s7comm_ext_example.so|mmtp_mqtt_ext_example.so) ;;
+	mmtp_modbus_example.so|mmtp_s7comm_ext_example.so|mmtp_mqtt_ext_example.so|mmtp_postgresql_example.so) ;;
 	*) cp -a "$f" "$P/" || exit 1 ;;
 	esac
 done
@@ -103,6 +105,11 @@ skip_lines(){ # log-name
 		"$TMP/make.$1.log" || true
 }
 
+skip_lines_pg(){ # log-name
+	grep -c -F '[SKIP] rules 251-254: required MMT-DPI plugin libraries are not installed' \
+		"$TMP/make.$1.log" || true
+}
+
 fail_on_rebuild(){ # log-name context
 	if grep -q -E '^\[COMPILE\]|^\[RE-COMPILE\]|^\[ARCHIVE\]|^\[LIBRARY\]|^>>> Generate|INFO_SEC: Encoded' \
 		"$TMP/make.$1.log"; then
@@ -119,13 +126,19 @@ run_make stock-first -j"$JOBS"
 	fail "stock make: conditional rules were built without their plugins"
 [ "$(skip_lines stock-first)" -eq 1 ] || \
 	fail "stock make: expected one skip line, got $(skip_lines stock-first)"
+[ "$(skip_lines_pg stock-first)" -eq 1 ] || \
+	fail "stock make: expected one postgresql skip line, got $(skip_lines_pg stock-first)"
 run_make stock-second -j1
 fail_on_rebuild stock-second "stock plugins"
 [ "$(skip_lines stock-second)" -eq 1 ] || \
 	fail "repeated stock make: expected one skip line, got $(skip_lines stock-second)"
+[ "$(skip_lines_pg stock-second)" -eq 1 ] || \
+	fail "repeated stock make: expected one postgresql skip line, got $(skip_lines_pg stock-second)"
 run_make stock-install -j"$JOBS" install
 [ "$(skip_lines stock-install)" -eq 1 ] || \
 	fail "stock make install: expected one skip line, got $(skip_lines stock-install)"
+[ "$(skip_lines_pg stock-install)" -eq 1 ] || \
+	fail "stock make install: expected one postgresql skip line, got $(skip_lines_pg stock-install)"
 [ -d "$I/rules" ] || fail "stock make install: $I/rules is missing"
 if [ -d "$I/rules" ]; then
 	[ "$(count_rules "$I/rules")" -eq "$EXPECTED_STOCK_COUNT" ] || \

@@ -73,14 +73,17 @@ find "$B" -name "*.o" -delete
 rm -f "$B"/mmt_sec_standalone "$B"/mmt_sec_server "$B"/compile_rule \
 	"$B"/rule_info "$B"/rules/*.so "$B"/.build-flavor
 
-# Start from the same plugin directory content minus the three protocol
-# plugins: SDK plugins such as libmmt_tcpip.so stay constant across both legs,
-# so the signature change isolates the protocol-plugin exposure/removal.
+# Start from the same plugin directory content minus the conditional protocol
+# plugins (the three issue53 ones and the issue103 PostgreSQL one): SDK
+# plugins such as libmmt_tcpip.so stay constant across both legs, so the
+# signature change isolates the protocol-plugin exposure/removal. Keeping
+# mmtp_postgresql_example.so out also keeps rules 251-254 unbuilt, so the
+# reverse leg's `find -newer` count stays the shipped-rule total.
 shopt -s nullglob
 for f in "$PLUGIN_DIR"/*.so; do
 	base=${f##*/}
 	case $base in
-	mmtp_modbus_example.so|mmtp_s7comm_ext_example.so|mmtp_mqtt_ext_example.so) ;;
+	mmtp_modbus_example.so|mmtp_s7comm_ext_example.so|mmtp_mqtt_ext_example.so|mmtp_postgresql_example.so) ;;
 	*) cp -a "$f" "$P/" || exit 1 ;;
 	esac
 done

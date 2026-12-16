@@ -79,10 +79,12 @@ make -j1 compile_rule sample_rules > "$TMP/settle.log" 2>&1 || {
 
 # sample_rules includes conditional rules 233-240 when the effective plugin
 # directory passed by the Makefile has libmmt_tcpip and the three protocol
-# plugin libraries. Mirror the Makefile's file test here so the "every rule"
-# legs expect the same set sample_rules plans.
+# plugin libraries, and conditional rules 251-254 when it has libmmt_tcpip
+# and the PostgreSQL plugin library. Mirror the Makefile's file tests here
+# so the "every rule" legs expect the same set sample_rules plans.
 PLUGIN_DIR=${1:-}
 ISSUE53_RULE_COUNT=0
+ISSUE103_RULE_COUNT=0
 if [ -n "$PLUGIN_DIR" ]; then
 	issue53_present=1
 	for so in libmmt_tcpip.so mmtp_modbus_example.so \
@@ -90,11 +92,17 @@ if [ -n "$PLUGIN_DIR" ]; then
 		[ -f "$PLUGIN_DIR/$so" ] || issue53_present=0
 	done
 	[ "$issue53_present" -eq 1 ] && ISSUE53_RULE_COUNT=8
+	issue103_present=1
+	for so in libmmt_tcpip.so mmtp_postgresql_example.so; do
+		[ -f "$PLUGIN_DIR/$so" ] || issue103_present=0
+	done
+	[ "$issue103_present" -eq 1 ] && ISSUE103_RULE_COUNT=4
 fi
 # dep_probe.xml is added in the STATIC_LINK leg below, so count the stock
 # rules at the point of use rather than once here.
 expected_rule_count(){
-	echo $(( $(find rules -maxdepth 1 -name '*.xml' | wc -l) + ISSUE53_RULE_COUNT ))
+	echo $(( $(find rules -maxdepth 1 -name '*.xml' | wc -l) \
+		+ ISSUE53_RULE_COUNT + ISSUE103_RULE_COUNT ))
 }
 
 # count of `compile_rule rules/...` recipe lines a dry run would run

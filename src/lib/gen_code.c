@@ -1007,6 +1007,48 @@ static inline void _iterate_event_to_verify_id( void *key, void *data, void *use
 }
 
 
+/**
+ * `#mmt_no_export( proto.att )` marks the proto.atts under it internal-only:
+ * they stay in the rule-wide proto_atts (the engine still extracts them and
+ * the guards resolve them through msg_values) but they are left out of the
+ * event's proto_atts_events - hence of the event's presence mask and of the
+ * alert's serialized attributes. The generated guard calls the identity
+ * macro mmt_no_export() of pre_embedded_functions.h, so the marked argument
+ * is passed through unchanged.
+ */
+#define MMT_NO_EXPORT_FUNCTION "mmt_no_export"
+
+/**
+ * Same traversal as _get_unique_variables_of_expression but skips the
+ * parameters of any #mmt_no_export(...) call, so the event's
+ * proto_atts_events only lists the exported attributes.
+ */
+static size_t _get_exportable_variables_of_expression( const expression_t *expr, mmt_map_t *map ){
+	size_t var_count = 0;
+	void *ptr;
+	const link_node_t *p;
+
+	if( expr == NULL ) return 0;
+
+	switch( expr->type ){
+	case VARIABLE:
+		ptr = mmt_map_set_data( map, expr->variable, expr->variable, NO );
+		if( ptr == NULL )
+			var_count ++;
+		break;
+	case CONSTANT:
+		break;
+	case OPERATION:
+		if( expr->operation->operator == FUNCTION
+				&& strcmp( expr->operation->name, MMT_NO_EXPORT_FUNCTION ) == 0 )
+			break;
+		for( p = expr->operation->params_list; p != NULL; p = p->next )
+			var_count += _get_exportable_variables_of_expression( (expression_t *) p->data, map );
+		break;
+	}
+	return var_count;
+}
+
 static inline void _iterate_variable_to_add_to_a_new_map_2( void *key, void *data, void *user_data, size_t index, size_t total ){
 	struct _user_data *_u_data = (struct _user_data *) user_data;
 	variable_t *var = (variable_t *) data;
@@ -1036,8 +1078,15 @@ static inline void _iterate_events_to_get_variables_of_each_event( void *key, vo
 	_u_data.uint16_val = ev->id;
 	_u_data.map = (mmt_map_t *)user_data;
 
-	//map stores a set of variables using in event #ev
-	var_count = get_unique_variables_of_expression( ev->expression, &map, YES );
+	//map stores a set of variables using in event #ev, without the variables
+	//marked #mmt_no_export(...) - those stay in the rule-wide proto_atts but
+	//must not land in proto_atts_events (presence mask, alert attributes)
+	map = mmt_map_init( compare_variable_name_and_index );
+	var_count = _get_exportable_variables_of_expression( ev->expression, map );
+	if( var_count == 0 ){
+		mmt_map_free( map, NO );
+		map = NULL;
+	}
 
 	//add the variables to one or more linked-lists of events the variables belong to
 	//e.g., event #ev may use 2 variables in its boolean expression: ( ip.src == ip.dst.2 )
