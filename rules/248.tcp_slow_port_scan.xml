@@ -1,0 +1,283 @@
+<beginning>
+<!-- Detection Rule 248: slow TCP port scan against one host.
+
+     Signal: one IPv4 source reaches many distinct TCP destination ports of one IPv4
+     destination host within a fixed window. Two scan variants are covered by one
+     tracker:
+
+     - SYN-only probes: a packet with SYN set and ACK clear counts the destination
+       port at once. A half-open scan (nmap -sS), a full-connect scan (nmap -sT) and
+       any other connection attempt all start with such a packet, so counting at the
+       SYN covers every variant whose handshake is captured.
+     - Full connections whose handshake was not captured (a capture starting
+       mid-stream, or a lost first segment): the destination port is counted when the
+       connection is confirmed instead. Confirmation is either an observed handshake
+       completing (the client answers a captured SYN-ACK) or the first client
+       payload-bearing segment to the port, which only an established connection
+       produces. A bare ACK to a port whose handshake was not observed does not
+       count, so ACK-flag scans do not inflate the set.
+
+     Distinctness is by destination port only: retransmitted SYNs and retransmitted
+     data to an already counted port do not count again, so normal retransmission
+     cannot raise the counter.
+
+     Parameters:
+       MMT_SEC_TCP_PSCAN_MIN_PORTS, integer default 10, range 1-64: distinct
+         destination ports of one host in one window before one alert. The default
+         flags the validation scan of 14 ports in 36 s while a normal client that
+         browses a handful of ports per minute stays silent.
+       MMT_SEC_TCP_PSCAN_WINDOW_S, integer default 60, range 1-3600: fixed window
+         length in seconds. A slow scan that spreads its probes over more than the
+         window stays under the threshold; lengthen the window for slower scans at
+         the cost of a longer window an attacker can evade under.
+
+     Bounded state: two shared tables protected by one mutex. The port table holds
+     1024 source+destination host slots, 8 probes, oldest-entry eviction; each slot
+     stores at most 64 distinct ports of its current fixed window and reports at
+     most once per window. The pending-handshake table holds 4096 flow slots, 8
+     probes, oldest-entry eviction; an entry lives only from a captured SYN-ACK to
+     the client's next segment. IPv6, scans spread over more than the window, scans
+     below the port count, bare ACK scans, and connections whose handshake and
+     payload both escape the capture do not match. A host that legitimately opens
+     connections to more than the threshold of ports of one server in one window
+     can match; raise the threshold or the window for such a deployment.
+
+     Sources: https://attack.mitre.org/techniques/T1046/ (MITRE ATT&CK Network
+       Service Discovery).
+     References: ATT&CK T1046; CVE none found
+-->
+<embedded_functions><![CDATA[
+#include <errno.h>
+#include <pthread.h>
+#include <sys/time.h>
+
+#define TCP_PSCAN_SLOTS 1024
+#define TCP_PSCAN_FLOW_SLOTS 4096
+#define TCP_PSCAN_PROBES 8
+#define TCP_PSCAN_MAX_PORTS 64
+#define TCP_PSCAN_IPV4_LEN 4
+
+struct tcp_pscan_slot {
+	uint8_t used;
+	uint8_t alerted;
+	unsigned int count;
+	uint64_t window_start_us;
+	uint64_t last_seen_us;
+	unsigned char source[TCP_PSCAN_IPV4_LEN];
+	unsigned char target[TCP_PSCAN_IPV4_LEN];
+	uint16_t ports[TCP_PSCAN_MAX_PORTS];
+};
+
+/* a SYN-ACK whose connection is not confirmed yet (mid-stream handshake) */
+struct tcp_pscan_flow {
+	uint8_t used;
+	uint64_t last_seen_us;
+	unsigned char client[TCP_PSCAN_IPV4_LEN];
+	unsigned char server[TCP_PSCAN_IPV4_LEN];
+	uint16_t client_port;
+	uint16_t server_port;
+};
+
+static struct tcp_pscan_slot tcp_pscan_table[TCP_PSCAN_SLOTS];
+static struct tcp_pscan_flow tcp_pscan_flows[TCP_PSCAN_FLOW_SLOTS];
+static pthread_mutex_t tcp_pscan_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned int tcp_pscan_min_ports = 10;
+static uint64_t tcp_pscan_window_us = 60ULL * 1000000ULL;
+
+static int tcp_pscan_parse( const char *str, unsigned long min, unsigned long max, unsigned long *value ){
+	const char *p;
+	char *end;
+	unsigned long v;
+	for( p = str; *p >= '0' && *p <= '9'; p++ )
+		;
+	if( p == str || *p != '\0' || ( str[0] == '0' && str[1] != '\0' ))
+		return 0;
+	errno = 0;
+	v = strtoul( str, &end, 10 );
+	if( errno != 0 || *end != '\0' || v < min || v > max )
+		return 0;
+	*value = v;
+	return 1;
+}
+
+static void tcp_pscan_env( const char *name, unsigned long min, unsigned long max, unsigned long *value ){
+	const char *str = getenv( name );
+	if( str != NULL && !tcp_pscan_parse( str, min, max, value ))
+		mmt_warn( "Rule 248: ignored %s=\"%s\": expected a decimal integer from %lu to %lu; using the default %lu",
+			name, str, min, max, *value );
+}
+
+void on_load(){
+	unsigned long min_ports = tcp_pscan_min_ports;
+	unsigned long window_s = tcp_pscan_window_us / 1000000;
+	tcp_pscan_env( "MMT_SEC_TCP_PSCAN_MIN_PORTS", 1, TCP_PSCAN_MAX_PORTS, &min_ports );
+	tcp_pscan_env( "MMT_SEC_TCP_PSCAN_WINDOW_S", 1, 3600, &window_s );
+	tcp_pscan_min_ports = (unsigned int) min_ports;
+	tcp_pscan_window_us = (uint64_t) window_s * 1000000;
+}
+
+void on_unload(){
+}
+
+static inline uint64_t tcp_pscan_now_us( const void *utime ){
+	const struct timeval *tv = (const struct timeval *) utime;
+	if( tv == NULL )
+		return 0;
+	return (uint64_t) tv->tv_sec * 1000000ULL + (uint64_t) tv->tv_usec;
+}
+
+static inline uint32_t tcp_pscan_mix( uint32_t h ){
+	h ^= h >> 16;
+	h *= 0x85ebca6bu;
+	h ^= h >> 13;
+	h *= 0xc2b2ae35u;
+	h ^= h >> 16;
+	return h;
+}
+
+static inline uint32_t tcp_pscan_pair_hash( const char *src, const char *dst ){
+	uint32_t h = 2166136261u;
+	int i;
+	for( i = 0; i < TCP_PSCAN_IPV4_LEN; i++ ){
+		h = ( h ^ ((const unsigned char *) src)[i] ) * 16777619u;
+		h = ( h ^ ((const unsigned char *) dst)[i] ) * 16777619u;
+	}
+	return tcp_pscan_mix( h );
+}
+
+static inline uint32_t tcp_pscan_flow_hash( const char *client, const char *server, uint16_t client_port, uint16_t server_port ){
+	uint32_t h = tcp_pscan_pair_hash( client, server );
+	h = ( h ^ client_port ) * 16777619u;
+	h = ( h ^ server_port ) * 16777619u;
+	return tcp_pscan_mix( h );
+}
+
+static inline int tcp_pscan_flow_match( const struct tcp_pscan_flow *flow, const char *client, const char *server, uint16_t client_port, uint16_t server_port ){
+	return memcmp( flow->client, client, TCP_PSCAN_IPV4_LEN ) == 0
+		&& memcmp( flow->server, server, TCP_PSCAN_IPV4_LEN ) == 0
+		&& flow->client_port == client_port
+		&& flow->server_port == server_port;
+}
+
+/* Counts one distinct port of one source/destination pair; returns 1 once when the
+ * pair reaches the threshold in its current fixed window. */
+static inline int tcp_pscan_count_port( const char *src, const char *dst, uint16_t port, uint64_t now ){
+	uint32_t hash = tcp_pscan_pair_hash( src, dst );
+	int i, ret = 0;
+	struct tcp_pscan_slot *slot = NULL, *oldest = NULL;
+	for( i = 0; i < TCP_PSCAN_PROBES; i++ ){
+		struct tcp_pscan_slot *cand = &tcp_pscan_table[ (hash + i) % TCP_PSCAN_SLOTS ];
+		if( cand->used && memcmp( cand->source, src, TCP_PSCAN_IPV4_LEN ) == 0
+				&& memcmp( cand->target, dst, TCP_PSCAN_IPV4_LEN ) == 0 ){
+			slot = cand;
+			break;
+		}
+		if( oldest == NULL || !cand->used || ( oldest->used && cand->last_seen_us < oldest->last_seen_us ) )
+			oldest = cand;
+	}
+	if( slot == NULL ){
+		slot = oldest;
+		if( slot == NULL )
+			return 0;
+		memset( slot, 0, sizeof( *slot ) );
+		slot->used = 1;
+		memcpy( slot->source, src, TCP_PSCAN_IPV4_LEN );
+		memcpy( slot->target, dst, TCP_PSCAN_IPV4_LEN );
+		slot->window_start_us = now;
+	}
+	slot->last_seen_us = now;
+	if( now < slot->window_start_us || now - slot->window_start_us > tcp_pscan_window_us ){
+		slot->window_start_us = now;
+		slot->count = 0;
+		slot->alerted = 0;
+	}
+	for( i = 0; i < (int) slot->count; i++ )
+		if( slot->ports[i] == port )
+			return 0; /* already counted: retransmission or repeat connection */
+	if( slot->count < TCP_PSCAN_MAX_PORTS )
+		slot->ports[slot->count++] = port;
+	if( !slot->alerted && slot->count >= tcp_pscan_min_ports ){
+		slot->alerted = 1;
+		ret = 1;
+	}
+	return ret;
+}
+
+/* Tracks SYN-ACKs waiting for their connection to be confirmed. Returns 1 when
+ * confirming this flow makes its source/destination pair reach the threshold.
+ * A SYN or a SYN-ACK identifies its direction by its flags alone; a non-SYN
+ * segment first tries a pending connection, then falls back to mmt-dpi's
+ * ip.server_addr (the peer of the first observed sender of the session), so a
+ * server streaming to one client over many ephemeral ports is not miscounted. */
+static inline int em_tcp_slow_port_scan( const char *ip_src, const char *ip_dst, const char *ip_server, double src_port, double dest_port, double flags, double payload_len, const void *utime ){
+	uint64_t now;
+	uint16_t sport = (uint16_t) src_port;
+	uint16_t dport = (uint16_t) dest_port;
+	unsigned int f = (unsigned int) flags;
+	int i, ret = 0;
+	struct tcp_pscan_flow *oldest = NULL, *flow = NULL;
+
+	if( ip_src == NULL || ip_dst == NULL || utime == NULL )
+		return 0;
+	now = tcp_pscan_now_us( utime );
+	pthread_mutex_lock( &tcp_pscan_lock );
+
+	if( ( f & 0x12 ) == 0x02 ){
+		/* Client SYN: a probe or the start of a full connection; the port counts now. */
+		ret = tcp_pscan_count_port( ip_src, ip_dst, dport, now );
+	}else if( ( f & 0x12 ) == 0x12 ){
+		/* Server SYN-ACK: remember the pending connection (client-oriented key). */
+		uint32_t hash = tcp_pscan_flow_hash( ip_dst, ip_src, dport, sport );
+		for( i = 0; i < TCP_PSCAN_PROBES; i++ ){
+			struct tcp_pscan_flow *cand = &tcp_pscan_flows[ (hash + i) % TCP_PSCAN_FLOW_SLOTS ];
+			if( cand->used && tcp_pscan_flow_match( cand, ip_dst, ip_src, dport, sport ) ){
+				flow = cand;
+				break;
+			}
+			if( oldest == NULL || !cand->used || ( oldest->used && cand->last_seen_us < oldest->last_seen_us ) )
+				oldest = cand;
+		}
+		if( flow == NULL && oldest != NULL ){
+			flow = oldest;
+			memset( flow, 0, sizeof( *flow ) );
+			flow->used = 1;
+			memcpy( flow->client, ip_dst, TCP_PSCAN_IPV4_LEN );
+			memcpy( flow->server, ip_src, TCP_PSCAN_IPV4_LEN );
+			flow->client_port = dport;
+			flow->server_port = sport;
+		}
+		if( flow != NULL )
+			flow->last_seen_us = now;
+	}else if( ( f & 0x02 ) == 0 && ( f & 0x10 ) != 0 ){
+		/* Non-SYN client segment. A payload confirms an established connection even
+		 * when nothing of the handshake was captured; a bare ACK confirms only a
+		 * pending connection whose SYN-ACK was captured. */
+		uint32_t hash = tcp_pscan_flow_hash( ip_src, ip_dst, sport, dport );
+		for( i = 0; i < TCP_PSCAN_PROBES; i++ ){
+			struct tcp_pscan_flow *cand = &tcp_pscan_flows[ (hash + i) % TCP_PSCAN_FLOW_SLOTS ];
+			if( cand->used && tcp_pscan_flow_match( cand, ip_src, ip_dst, sport, dport ) ){
+				flow = cand;
+				break;
+			}
+		}
+		if( flow != NULL ){
+			flow->used = 0; /* confirmed: drop the pending entry */
+			ret = tcp_pscan_count_port( ip_src, ip_dst, dport, now );
+		}else if( payload_len > 0.0 && ip_server != NULL
+				&& memcmp( ip_dst, ip_server, TCP_PSCAN_IPV4_LEN ) == 0 ){
+			/* first payload toward the session server confirms the connection */
+			ret = tcp_pscan_count_port( ip_src, ip_dst, dport, now );
+		}
+	}
+
+	pthread_mutex_unlock( &tcp_pscan_lock );
+	return ret;
+}
+]]></embedded_functions>
+
+<property property_id="248" type_property="ATTACK"
+     description="Slow TCP port scan: one IPv4 source reaches many distinct TCP ports of one host (default: 10 ports within 60 s)">
+    <event description="Connection attempt reaching the distinct-port scan threshold of one host"
+        boolean_expression="((ip.version == 4) &amp;&amp; (#em_tcp_slow_port_scan(ip.src, ip.dst, ip.server_addr, tcp.src_port, tcp.dest_port, tcp.flags, tcp.payload_len, meta.utime) == 1))"/>
+</property>
+</beginning>

@@ -105,8 +105,9 @@ uint16_t _mmt_sec_hash_proto_attribute_without_lock( uint32_t proto_id, uint32_t
 }
 
 void _filter_rules( const char *rule_mask ){
-	uint32_t *rule_range, rule_id;
-	int i, j, k, count;
+	uint32_t *rule_range;
+	size_t count, i, j, write_index;
+	bool is_excluded;
 
 	if( rule_mask == NULL || strlen( rule_mask ) == 0 )
 		return;
@@ -114,22 +115,29 @@ void _filter_rules( const char *rule_mask ){
 	//rules are not verified
 	count = expand_number_range( rule_mask, &rule_range );
 	if( count > 0 ){
-		//move ignored rules to the end
-		//rule_ptr will ignored the last n rules
-		for( j=count-1; j>=0; j-- ){
-			rule_id = rule_range[ j ];
-			if( rules_count == 0 )
-				return;
-
-			for( k=rules_count-1; k>=0; k-- )
-				if( rule_id == rules[k]->id ){
-					//ignore this rule: rules_array[rules_count--]
-					rules_count --;
-
-					rules[k] = rules[ rules_count ];;
+		/* Compact the array in one pass, keeping the relative order of the
+		 * surviving rules unchanged (stable removal): the survivors stay in
+		 * the order in which the rules were loaded.
+		 * The previous swap-removal moved the last surviving rule into the
+		 * slot of each excluded one, so the execution order of the survivors
+		 * depended on how many rules were loaded and on which ones were
+		 * excluded. As the alerts of several rules firing on the same packet
+		 * are emitted in rule order (mmt_single_sec_process), loading an
+		 * unrelated rule, even one that never alerts, could reorder
+		 * simultaneous alerts. */
+		write_index = 0;
+		for( i=0; i<rules_count; i++ ){
+			is_excluded = false;
+			for( j=0; j<count; j++ )
+				if( rules[i]->id == rule_range[j] ){
+					is_excluded = true;
 					break;
 				}
+
+			if( ! is_excluded )
+				rules[ write_index++ ] = rules[i];
 		}
+		rules_count = write_index;
 	}
 	mmt_mem_free( rule_range );
 }
