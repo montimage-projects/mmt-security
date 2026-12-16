@@ -15,13 +15,27 @@
      starts an unknown connection is accepted only when it parses as an HTTP
      request line ("METHOD SP path SP HTTP/"), which fixes the client and
      server directions of the flow. Each flow keeps a bounded FIFO of its
-     outstanding requests, so HTTP/1.1 pipelined responses
+     outstanding requests (each entry records the auth-path flag and whether the
+     method is HEAD or CONNECT), so HTTP/1.1 pipelined responses
      are matched to their requests in order; a response with an empty queue is
-     ignored. Content-Length (a bounded decimal) skips request and response
-     bodies, so several pipelined messages in one segment stay aligned; a message
-     whose header terminator or body is not fully captured pauses the direction,
-     and a response without Content-Length consumes the rest of the connection as
-     body, as delimited-by-close HTTP/1.x does. Informational 1xx responses are
+     ignored. A response to HEAD never carries a body whatever Content-Length or
+     Transfer-Encoding says, and a 2xx response to CONNECT turns the rest of the
+     connection into opaque tunnel bytes (a non-2xx answer to CONNECT keeps the
+     normal response framing). Body framing follows Transfer-Encoding when it is
+     present (it wins over Content-Length): a final "chunked" coding is decoded
+     across segment boundaries by a bounded state machine (chunk-size lines with
+     optional extensions, chunk data, per-chunk CRLF, the terminal zero chunk and
+     bounded trailers, none of which are body bytes); any other final coding or a
+     malformed frame consumes the rest of that direction as unparseable rather
+     than resynchronizing by guessing. The same decoding skips request bodies,
+     so chunked POST/PUT requests do not desynchronize the request stream.
+     Content-Length (a bounded decimal) skips fixed request and response
+     bodies, so several pipelined messages in one segment stay aligned; a
+     message whose header terminator is not fully captured loses the rest of
+     that segment (bytes are consumed, not buffered: a header split across
+     segments is a detection limit), and a response without Content-Length or
+     chunked consumes the rest of the connection as body, as delimited-by-close
+     HTTP/1.x does. Informational 1xx responses are
      bodyless and non-final: they neither consume a queued request nor start a
      close-delimited body; the final no-body statuses 204 and 304 consume one but
      carry no body either. Per direction, the first data sequence number seen
@@ -59,7 +73,8 @@
      request FIFO (16) evicts its oldest entry: later responses of that flow may
      then be matched to the wrong request or skipped. Limits (evasion): IPv4
      only; a request or status line not at the start of a segment is not seen
-     (fragmentation before a complete line, mid-capture start); paths and status
+     (fragmentation before a complete line, mid-capture start); a header block
+     split across segments loses the bytes already captured; paths and status
      inside bodies are ignored; HTTPS is unreadable; IPv6 is not tracked.
 
      Sources: https://attack.mitre.org/techniques/T1110/ (MITRE ATT&CK Brute
@@ -83,12 +98,33 @@
 #define ABF_HEADER_LIMIT 8192   /* bound of the scan for the header terminator */
 #define ABF_CL_MAX (1u << 30)
 
+/* request flags kept in the outstanding-request FIFO */
+#define ABF_F_AUTH 1    /* the request path matched a configured auth prefix */
+#define ABF_F_HEAD 2    /* the request method is HEAD: its response has no body */
+#define ABF_F_CONNECT 4 /* the request method is CONNECT: 2xx tunnels the flow */
+
+/* per-direction stream state: what the next captured bytes of a direction are */
+#define ABF_S_MSG 0       /* at an HTTP message boundary */
+#define ABF_S_CLOSE 1     /* close-delimited body: consume to the end */
+#define ABF_S_LEN 2       /* Content-Length body: rem bytes left */
+#define ABF_S_TUNNEL 3    /* CONNECT 2xx tunnel: opaque bytes to the end */
+#define ABF_S_DEAD 4      /* malformed/unsupported framing: consume to the end */
+#define ABF_S_CK_SIZE 5   /* chunked body: reading the chunk-size line */
+#define ABF_S_CK_EXT 6    /* chunked body: inside a chunk-size extension */
+#define ABF_S_CK_SIZE_LF 7 /* chunked body: chunk-size line ends with LF */
+#define ABF_S_CK_DATA 8   /* chunked body: rem bytes of chunk data left */
+#define ABF_S_CK_EOL 9    /* chunked body: CRLF ends the chunk data */
+#define ABF_S_CK_EOL_LF 10 /* chunked body: LF ends the chunk data CRLF */
+#define ABF_S_TRAILER 11  /* chunked body: trailer lines until the blank line */
+
 struct abf_flow {
 	uint8_t used;
 	uint8_t fifo_head, fifo_count;
-	uint8_t req_auth[ABF_REQ_FIFO]; /* nonzero: the request went to a configured auth path */
-	uint32_t cli_body_rem;          /* client body bytes still to skip */
-	uint32_t srv_body_rem;          /* server body bytes still to skip (UINT32_MAX: until close) */
+	uint8_t req_flags[ABF_REQ_FIFO]; /* ABF_F_* bits of each queued request */
+	uint8_t cli_state, srv_state;   /* ABF_S_* per direction */
+	uint8_t cli_digit, srv_digit;   /* chunked: a hex digit / trailer byte seen on the line */
+	uint16_t cli_line, srv_line;    /* chunked: bytes of the current size/trailer line */
+	uint32_t cli_rem, srv_rem;      /* ABF_S_LEN/ABF_S_CK_DATA bytes left; size accumulator in ABF_S_CK_SIZE */
 	uint32_t cli_next_seq;          /* next expected client data sequence, 0 = unset */
 	uint32_t srv_next_seq;          /* next expected server data sequence, 0 = unset */
 	uint64_t last_seen_us;
@@ -317,10 +353,64 @@ static inline long abf_content_length( const unsigned char *p, size_t off, size_
 	return -1;
 }
 
+/* Case-insensitive compare of n bytes. */
+static inline int abf_cicmp( const unsigned char *a, const char *b, size_t n ){
+	size_t i;
+	for( i = 0; i < n; i++ ){
+		unsigned char c = a[i];
+		if( c >= 'A' && c <= 'Z' )
+			c += 'a' - 'A';
+		if( c != (unsigned char) b[i] )
+			return 0;
+	}
+	return 1;
+}
+
+/* Reads the last coding of the last Transfer-Encoding header of the block
+ * p[off..end), case-insensitively: 1 when it is "chunked", -1 when a header is
+ * present but ends on another coding, 0 when the header is absent. A
+ * Transfer-Encoding takes precedence over Content-Length; a final coding that
+ * is not chunked is unsupported. */
+static inline int abf_transfer_encoding( const unsigned char *p, size_t off, size_t end ){
+	static const char name[] = "transfer-encoding:";
+	size_t i = off, j, b, t;
+	int ret = 0;
+	while( i + sizeof( name ) - 1 < end ){
+		for( j = 0; j < sizeof( name ) - 1; j++ ){
+			unsigned char c = p[i + j];
+			if( c >= 'A' && c <= 'Z' )
+				c += 'a' - 'A';
+			if( c != (unsigned char) name[j] )
+				break;
+		}
+		if( j == sizeof( name ) - 1 ){
+			/* last comma-separated coding of this header line */
+			b = i + j;
+			while( b < end && p[b] != '\r' && p[b] != '\n' )
+				b++;
+			t = b;
+			while( t > i + j && p[t - 1] != ',' )
+				t--;
+			while( t < b && ( p[t] == ' ' || p[t] == '\t' ) )
+				t++;
+			while( b > t && ( p[b - 1] == ' ' || p[b - 1] == '\t' ) )
+				b--;
+			ret = b - t == 7 && abf_cicmp( p + t, "chunked", 7 ) ? 1 : -1;
+			i = b;
+		}
+		while( i < end && p[i] != '\n' )
+			i++;
+		if( i < end )
+			i++;
+	}
+	return ret;
+}
+
 /* Parses "METHOD SP path SP HTTP/x" at p[off..len). On success returns the
  * index of the first byte after the line's end-of-line, or len when the line
- * runs to the segment end, and stores the path bounds. Returns -1 otherwise. */
-static inline long abf_request_line( const unsigned char *p, size_t off, size_t len, size_t *path_off, size_t *path_len ){
+ * runs to the segment end, and stores the method and path bounds. Returns -1
+ * otherwise. */
+static inline long abf_request_line( const unsigned char *p, size_t off, size_t len, size_t *m_off, size_t *m_len, size_t *path_off, size_t *path_len ){
 	size_t i = off, end, m;
 	if( len - off > ABF_LINE_LIMIT )
 		end = off + ABF_LINE_LIMIT;
@@ -331,6 +421,8 @@ static inline long abf_request_line( const unsigned char *p, size_t off, size_t 
 		;
 	if( i == m || i >= end || p[i] != ' ' )
 		return -1;
+	*m_off = m;
+	*m_len = i - m;
 	i++;
 	m = i;
 	while( i < end && p[i] != ' ' && p[i] != '\r' && p[i] != '\n' )
@@ -420,10 +512,138 @@ static inline int abf_count_failure( const char *client, const char *server, uin
 	return ret;
 }
 
-/* Advances the sequence tracker over a just-captured data segment: skips retransmitted
- * bytes once and consumes a pending body. Returns the remaining bounded data
- * length and moves *data past the skipped bytes. */
-static inline size_t abf_segment_data( const unsigned char **data, size_t len, uint32_t seq, uint32_t *next_seq, uint32_t *body_rem ){
+/* A complete chunk-size line was read: a zero size starts the trailer section,
+ * a positive one starts chunk data. */
+static inline void abf_chunk_size_done( uint8_t *st, uint8_t *dig, uint16_t *ln, uint32_t *rem ){
+	*ln = 0;
+	*dig = 0;
+	*st = *rem == 0 ? ABF_S_TRAILER : ABF_S_CK_DATA;
+}
+
+/* Consumes stream bytes while the direction is inside a body, a chunked body,
+ * a CONNECT tunnel or the fail-closed state, across segment boundaries.
+ * *counted grows by the decoded body-data bytes when it is not NULL (chunk
+ * framing and trailers are never counted). Returns the number of d[0..len)
+ * bytes consumed; a return below len means the direction is back at a message
+ * boundary (ABF_S_MSG). Anything unexpected turns the direction ABF_S_DEAD:
+ * the rest of it is consumed as unparseable instead of resynchronizing by
+ * guessing. */
+static inline size_t abf_body_consume( uint8_t *st, uint8_t *dig, uint16_t *ln, uint32_t *rem, const unsigned char *d, size_t len, uint64_t *counted ){
+	size_t i = 0;
+	uint32_t n;
+	unsigned char c;
+	while( i < len && *st != ABF_S_MSG ){
+		if( *st == ABF_S_LEN || *st == ABF_S_CK_DATA ){
+			n = (uint32_t) ( len - i ) < *rem ? (uint32_t) ( len - i ) : *rem;
+			*rem -= n;
+			i += n;
+			if( counted != NULL )
+				*counted += n;
+			if( *rem == 0 )
+				*st = *st == ABF_S_LEN ? ABF_S_MSG : ABF_S_CK_EOL;
+			continue;
+		}
+		if( *st == ABF_S_CLOSE ){
+			if( counted != NULL )
+				*counted += len - i;
+			return len;
+		}
+		if( *st == ABF_S_TUNNEL || *st == ABF_S_DEAD )
+			return len; /* opaque or unparseable bytes: never body bytes */
+		c = d[i++];
+		switch( *st ){
+		case ABF_S_CK_SIZE:
+			if( ++(*ln) > ABF_LINE_LIMIT ){
+				*st = ABF_S_DEAD;
+				break;
+			}
+			if( c >= '0' && c <= '9' ){
+				*dig = 1;
+				*rem = *rem > ( ABF_CL_MAX >> 4 ) ? ABF_CL_MAX : ( *rem << 4 ) + (uint32_t) ( c - '0' );
+			}else if( c >= 'a' && c <= 'f' ){
+				*dig = 1;
+				*rem = *rem > ( ABF_CL_MAX >> 4 ) ? ABF_CL_MAX : ( *rem << 4 ) + (uint32_t) ( c - 'a' + 10 );
+			}else if( c >= 'A' && c <= 'F' ){
+				*dig = 1;
+				*rem = *rem > ( ABF_CL_MAX >> 4 ) ? ABF_CL_MAX : ( *rem << 4 ) + (uint32_t) ( c - 'A' + 10 );
+			}else if( c == ';' ){
+				*st = *dig ? ABF_S_CK_EXT : ABF_S_DEAD;
+			}else if( c == '\r' ){
+				*st = *dig ? ABF_S_CK_SIZE_LF : ABF_S_DEAD;
+			}else if( c == '\n' ){
+				if( *dig )
+					abf_chunk_size_done( st, dig, ln, rem );
+				else
+					*st = ABF_S_DEAD;
+			}else{
+				*st = ABF_S_DEAD;
+			}
+			break;
+		case ABF_S_CK_SIZE_LF:
+			if( c == '\n' )
+				abf_chunk_size_done( st, dig, ln, rem );
+			else
+				*st = ABF_S_DEAD;
+			break;
+		case ABF_S_CK_EXT:
+			if( ++(*ln) > ABF_LINE_LIMIT )
+				*st = ABF_S_DEAD;
+			else if( c == '\n' )
+				abf_chunk_size_done( st, dig, ln, rem );
+			break;
+		case ABF_S_CK_EOL:
+			if( c == '\r' )
+				*st = ABF_S_CK_EOL_LF;
+			else if( c == '\n' ){
+				*st = ABF_S_CK_SIZE;
+				*ln = 0;
+				*dig = 0;
+				*rem = 0;
+			}else{
+				*st = ABF_S_DEAD;
+			}
+			break;
+		case ABF_S_CK_EOL_LF:
+			if( c == '\n' ){
+				*st = ABF_S_CK_SIZE;
+				*ln = 0;
+				*dig = 0;
+				*rem = 0;
+			}else{
+				*st = ABF_S_DEAD;
+			}
+			break;
+		default: /* ABF_S_TRAILER: bounded lines until the blank line */
+			if( ++(*ln) > ABF_HEADER_LIMIT ){
+				*st = ABF_S_DEAD;
+				break;
+			}
+			if( c == '\n' ){
+				if( !*dig )
+					*st = ABF_S_MSG; /* blank line: the chunked body is complete */
+				*dig = 0;
+				*ln = 0;
+			}else if( c != '\r' ){
+				*dig = 1;
+			}
+			break;
+		}
+	}
+	return i;
+}
+
+/* Enters the chunked-body state for one direction. */
+static inline void abf_chunked_start( uint8_t *st, uint8_t *dig, uint16_t *ln, uint32_t *rem ){
+	*st = ABF_S_CK_SIZE;
+	*dig = 0;
+	*ln = 0;
+	*rem = 0;
+}
+
+/* Advances the sequence tracker over a just-captured data segment: skips
+ * retransmitted bytes once. Returns the remaining bounded data length and moves
+ * *data past the skipped bytes. */
+static inline size_t abf_segment_data( const unsigned char **data, size_t len, uint32_t seq, uint32_t *next_seq ){
 	uint32_t skip, end_seq = seq + (uint32_t) len;
 	if( *next_seq == 0 )
 		*next_seq = seq;
@@ -438,100 +658,149 @@ static inline size_t abf_segment_data( const unsigned char **data, size_t len, u
 	}
 	if( end_seq > *next_seq )
 		*next_seq = end_seq;
-	if( *body_rem > 0 ){
-		skip = *body_rem == UINT32_MAX ? (uint32_t) len : ( *body_rem < len ? *body_rem : (uint32_t) len );
-		if( *body_rem != UINT32_MAX )
-			*body_rem -= skip;
-		*data += skip;
-		len -= skip;
-	}
 	return len;
 }
 
-/* Client direction: enqueue the auth flag of each complete request. */
+/* Client direction: enqueue the flags of each complete request and skip its
+ * body with the same framing rules as responses. */
 static inline void abf_client_data( struct abf_flow *flow, const unsigned char *p, size_t len, uint32_t seq ){
-	size_t dlen, path_off, path_len;
+	size_t dlen, m_off, m_len, path_off, path_len, n, avail;
 	const unsigned char *d = p;
 	long line_end, hdr_end, cl;
-	int msg = 0;
-	uint8_t auth;
-	dlen = abf_segment_data( &d, len, seq, &flow->cli_next_seq, &flow->cli_body_rem );
+	int msg = 0, te;
+	uint8_t flags;
+	dlen = abf_segment_data( &d, len, seq, &flow->cli_next_seq );
 	while( dlen > 0 && msg++ < ABF_MAX_MSG ){
-		line_end = abf_request_line( d, 0, dlen, &path_off, &path_len );
+		if( flow->cli_state != ABF_S_MSG ){
+			n = abf_body_consume( &flow->cli_state, &flow->cli_digit, &flow->cli_line, &flow->cli_rem, d, dlen, NULL );
+			d += n;
+			dlen -= n;
+			continue;
+		}
+		line_end = abf_request_line( d, 0, dlen, &m_off, &m_len, &path_off, &path_len );
 		if( line_end < 0 )
 			break;
 		hdr_end = abf_header_end( d, (size_t) line_end, dlen );
 		if( hdr_end < 0 )
-			break; /* headers not fully captured: wait for more data */
-		cl = abf_content_length( d, (size_t) line_end, (size_t) hdr_end );
-		auth = (uint8_t) abf_is_auth_path( d + path_off, path_len );
+			break; /* headers not fully captured: the rest of the segment is lost */
+		flags = (uint8_t) abf_is_auth_path( d + path_off, path_len );
+		if( m_len == 4 && memcmp( d + m_off, "HEAD", 4 ) == 0 )
+			flags |= ABF_F_HEAD;
+		else if( m_len == 7 && memcmp( d + m_off, "CONNECT", 7 ) == 0 )
+			flags |= ABF_F_CONNECT;
 		if( flow->fifo_count == ABF_REQ_FIFO ){
 			flow->fifo_head = (uint8_t) ( ( flow->fifo_head + 1 ) % ABF_REQ_FIFO );
 			flow->fifo_count--;
 		}
-		flow->req_auth[ ( flow->fifo_head + flow->fifo_count ) % ABF_REQ_FIFO ] = auth;
+		flow->req_flags[ ( flow->fifo_head + flow->fifo_count ) % ABF_REQ_FIFO ] = flags;
 		flow->fifo_count++;
-		/* body of this request */
+		/* request body framing: Transfer-Encoding wins over Content-Length */
+		te = abf_transfer_encoding( d, (size_t) line_end, (size_t) hdr_end );
+		if( te != 0 ){
+			if( te == 1 )
+				abf_chunked_start( &flow->cli_state, &flow->cli_digit, &flow->cli_line, &flow->cli_rem );
+			else
+				flow->cli_state = ABF_S_DEAD; /* unsupported coding: fail closed */
+			d += hdr_end;
+			dlen -= (size_t) hdr_end;
+			continue;
+		}
+		cl = abf_content_length( d, (size_t) line_end, (size_t) hdr_end );
 		if( cl < 0 )
 			cl = 0;
-		if( (size_t) cl > dlen - (size_t) hdr_end ){
-			flow->cli_body_rem = (uint32_t) cl - (uint32_t) ( dlen - (size_t) hdr_end );
-			break;
+		avail = dlen - (size_t) hdr_end;
+		if( (size_t) cl <= avail ){
+			d += hdr_end + cl;
+			dlen -= (size_t) hdr_end + (size_t) cl;
+		}else{
+			flow->cli_state = ABF_S_LEN;
+			flow->cli_rem = (uint32_t) cl - (uint32_t) avail;
+			d += dlen;
+			dlen = 0;
 		}
-		d += hdr_end + cl;
-		dlen -= (size_t) hdr_end + (size_t) cl;
 	}
 }
 
 /* Server direction: pop one queued request per complete response; count a 401
  * or 403 only when its request went to a configured auth path. */
 static inline int abf_server_data( struct abf_flow *flow, const unsigned char *p, size_t len, uint32_t seq, uint64_t now ){
-	size_t dlen;
+	size_t dlen, n, avail;
 	const unsigned char *d = p;
 	long line_end, hdr_end, cl;
-	int msg = 0, ret = 0;
+	int msg = 0, ret = 0, te;
 	unsigned int status;
-	uint8_t auth;
-	dlen = abf_segment_data( &d, len, seq, &flow->srv_next_seq, &flow->srv_body_rem );
+	uint8_t flags;
+	dlen = abf_segment_data( &d, len, seq, &flow->srv_next_seq );
 	while( dlen > 0 && msg++ < ABF_MAX_MSG ){
+		if( flow->srv_state != ABF_S_MSG ){
+			n = abf_body_consume( &flow->srv_state, &flow->srv_digit, &flow->srv_line, &flow->srv_rem, d, dlen, NULL );
+			d += n;
+			dlen -= n;
+			continue;
+		}
 		line_end = abf_status_line( d, 0, dlen, &status );
 		if( line_end < 0 )
 			break;
 		hdr_end = abf_header_end( d, (size_t) line_end, dlen );
 		if( hdr_end < 0 )
-			break;
-		cl = abf_content_length( d, (size_t) line_end, (size_t) hdr_end );
-		/* 1xx is informational, not the final response of its request;
-		 * 204 and 304 are final but never carry a body. */
+			break; /* headers not fully captured: the rest of the segment is lost */
+		/* 1xx is informational, not the final response of its request */
 		if( status >= 100 && status < 200 ){
 			d += hdr_end;
 			dlen -= (size_t) hdr_end;
 			continue;
 		}
-		auth = 0;
+		flags = 0;
 		if( flow->fifo_count > 0 ){
-			auth = flow->req_auth[flow->fifo_head];
+			flags = flow->req_flags[flow->fifo_head];
 			flow->fifo_head = (uint8_t) ( ( flow->fifo_head + 1 ) % ABF_REQ_FIFO );
 			flow->fifo_count--;
 		}
-		if( ( status == 401 || status == 403 ) && auth )
+		if( ( status == 401 || status == 403 ) && ( flags & ABF_F_AUTH ) )
 			ret |= abf_count_failure( (const char *) flow->client, (const char *) flow->server, now );
-		if( status == 204 || status == 304 ){
+		/* final no-body responses; a response to HEAD never carries a body,
+		 * whatever Content-Length or Transfer-Encoding says */
+		if( status == 204 || status == 304 || ( flags & ABF_F_HEAD ) ){
 			d += hdr_end;
 			dlen -= (size_t) hdr_end;
 			continue;
 		}
-		/* body of this response; without Content-Length it runs to the close */
+		/* a 2xx answer to CONNECT turns both directions into an opaque tunnel;
+		 * a non-2xx answer keeps the normal response framing below */
+		if( ( flags & ABF_F_CONNECT ) && status >= 200 && status < 300 ){
+			flow->srv_state = ABF_S_TUNNEL;
+			flow->cli_state = ABF_S_TUNNEL;
+			d += hdr_end;
+			dlen -= (size_t) hdr_end;
+			continue;
+		}
+		te = abf_transfer_encoding( d, (size_t) line_end, (size_t) hdr_end );
+		if( te != 0 ){
+			if( te == 1 )
+				abf_chunked_start( &flow->srv_state, &flow->srv_digit, &flow->srv_line, &flow->srv_rem );
+			else
+				flow->srv_state = ABF_S_DEAD; /* unsupported coding: fail closed */
+			d += hdr_end;
+			dlen -= (size_t) hdr_end;
+			continue;
+		}
+		cl = abf_content_length( d, (size_t) line_end, (size_t) hdr_end );
+		avail = dlen - (size_t) hdr_end;
 		if( cl < 0 ){
-			flow->srv_body_rem = UINT32_MAX;
-			break;
+			flow->srv_state = ABF_S_CLOSE; /* delimited by the close */
+			d += hdr_end;
+			dlen -= (size_t) hdr_end;
+			continue;
 		}
-		if( (size_t) cl > dlen - (size_t) hdr_end ){
-			flow->srv_body_rem = (uint32_t) cl - (uint32_t) ( dlen - (size_t) hdr_end );
-			break;
+		if( (size_t) cl <= avail ){
+			d += hdr_end + cl;
+			dlen -= (size_t) hdr_end + (size_t) cl;
+		}else{
+			flow->srv_state = ABF_S_LEN;
+			flow->srv_rem = (uint32_t) cl - (uint32_t) avail;
+			d += dlen;
+			dlen = 0;
 		}
-		d += hdr_end + cl;
-		dlen -= (size_t) hdr_end + (size_t) cl;
 	}
 	return ret;
 }
@@ -564,8 +833,8 @@ static inline int em_http_auth_brute_force( const char *ip_src, const char *ip_d
 		if( flow != NULL ){
 			ret = abf_server_data( flow, payload, len, seq, now );
 		}else{
-			size_t path_off, path_len;
-			if( abf_request_line( payload, 0, len, &path_off, &path_len ) >= 0 ){
+			size_t m_off, m_len, path_off, path_len;
+			if( abf_request_line( payload, 0, len, &m_off, &m_len, &path_off, &path_len ) >= 0 ){
 				flow = abf_flow_add( ip_src, ip_dst, sport, dport, now );
 				if( flow != NULL )
 					abf_client_data( flow, payload, len, seq );

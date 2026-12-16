@@ -13,9 +13,10 @@ rebuilds the committed files byte for byte:
                                        # 98.http2_state_evasion, 98.http2_fuzzing_benign_json,
                                        # 97.98.http2_conn_table, 97.98.http2_tcp_flags
     python3 gen_issue102_http.py ../../pcap  # 249.http_auth_brute_force: burst/slow/pipelined/interim/
-                                           # direction attacks, benign and overlap.benign;
+                                           # direction/chunked/head attacks, benign and overlap.benign;
                                            # 250.http_large_download: single/cumulative/interim/
-                                           # direction attacks, benign and overlap.benign
+                                           # direction/chunked attacks, benign, overlap.benign,
+                                           # head.benign and chunked.benign
 
 `gen_http1.py` and `gen_h2.py` come from fork PR #12, `gen_review.py` from the
 fixes of its two reviews. `gen_issue102_http.py` covers rules 249 and 250
@@ -23,8 +24,11 @@ fixes of its two reviews. `gen_issue102_http.py` covers rules 249 and 250
 request/response join over mixed auth and non-auth paths, a segmented API
 response over the single-body limit, repeated bulk downloads over the
 cumulative limit, and focused regressions for overlap-extending
-retransmissions, interim/no-body responses and direction chosen by the
-established 4-tuple. `250.http_large_download.cumulative.attack` runs with
+retransmissions, interim/no-body responses, direction chosen by the
+established 4-tuple, bodyless HEAD responses carrying Content-Length, and
+chunked keep-alive responses split across TCP segments (only decoded chunk
+data counts as rule-250 body bytes, and the terminal chunk resynchronizes the
+stream). `250.http_large_download.cumulative.attack` runs with
 `MMT_SEC_HTTP_DL_CUM_LIMIT=8192` from its `check/pcap/*.env` file so the
 capture stays small while exercising the configurable limit; the small
 regression captures likewise lower the rule-249 failure or rule-250 body limit

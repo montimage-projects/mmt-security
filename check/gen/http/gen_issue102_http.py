@@ -53,6 +53,25 @@ Rule 250 (large download, defaults: single API body > 262144, cumulative >
   with "HTTP/" followed by an /api/ request, body limit lowered to 100:
   direction by the established 4-tuple queues both requests and the 120-byte
   response fires once.
+- 249.http_auth_brute_force.chunked.attack.pcap: two auth requests answered 401
+  with Transfer-Encoding: chunked, the chunking split across TCP segments,
+  burst limit lowered to 2: the decoder keeps the second response aligned and
+  the rule fires once. Without chunked decoding the first response would be
+  close-delimited and swallow the second.
+- 249.http_auth_brute_force.head.attack.pcap: HEAD then POST on an auth path,
+  the HEAD response carrying Content-Length but no body, both answered 401 with
+  the burst limit lowered to 2: staying aligned through the bodyless HEAD
+  response lets exactly two failures count and the rule fires once.
+- 250.http_large_download.head.benign.pcap: HEAD on an API path answered 200
+  with Content-Length above the (lowered) single-response limit but no body,
+  then a small GET response: silent, and still aligned for the next message.
+- 250.http_large_download.chunked.benign.pcap: a chunked /api/ response whose
+  decoded body stays under the lowered limit while its raw chunk framing would
+  cross it: only decoded body bytes count, silent.
+- 250.http_large_download.chunked.attack.pcap: a chunked /api/ response whose
+  decoded body crosses the lowered limit, split across TCP segments and
+  followed by another response: the rule fires once and the terminal chunk
+  leaves the stream aligned for the next message.
 """
 import sys
 from tcplib import Capture, CLIENT_MAC, SERVER_MAC
@@ -321,5 +340,100 @@ c.session(CLI, SRV, 49130, 80, [
     ("s", resp(b"ok") + resp(b"D" * 120)),
 ])
 c.write(sys.argv[1] + "/250.http_large_download.direction.attack.pcap")
+
+# ------------------------------------------------------------- 249 chunked keep-alive
+# Runs with MMT_SEC_HTTP_AUTH_BURST_LIMIT=2. Two /login requests each get a
+# 401 whose body is chunked; the chunks are segmented mid-size-line and
+# mid-data. Treating a chunked response as close-delimited swallows the second
+# response as body; the chunked decoder joins both and fires once.
+c = Capture(1701304000.0)
+r401c_head = (b"HTTP/1.1 401 Unauthorized\r\nServer: nginx\r\n"
+              b"Transfer-Encoding: chunked\r\n\r\n")
+r401c_body = b"5\r\nhello\r\n3;ext=x\r\nabc\r\n0\r\n\r\n"
+r401c = r401c_head + r401c_body
+c.session(CLI, SRV, 47040, 80, [
+    ("c", req("/login")),
+    ("s", r401c[:len(r401c_head) + 1]),  # stops inside the first size line
+    ("s", r401c[len(r401c_head) + 1:-7]),  # ends inside the last chunk data
+    ("s", r401c[-7:]),                   # chunk CRLF, zero chunk, blank line
+    ("c", req("/login")),
+    ("s", r401c),
+])
+c.write(sys.argv[1] + "/249.http_auth_brute_force.chunked.attack.pcap")
+
+# ------------------------------------------------------------- 249 HEAD response
+# Runs with MMT_SEC_HTTP_AUTH_BURST_LIMIT=2. A HEAD on /login gets a 401 with
+# Content-Length: 512 but, per RFC, no body; a POST /login gets a small 401.
+# Counting the HEAD Content-Length as body desynchronizes the stream and hides
+# the second failure; bodyless HEAD framing counts both and fires once.
+c = Capture(1701305000.0)
+r401_head = (b"HTTP/1.1 401 Unauthorized\r\nServer: nginx\r\n"
+             b"Content-Length: 512\r\n\r\n")
+c.session(CLI, SRV, 47050, 80, [
+    ("c", req("/login", method=b"HEAD")),
+    ("s", r401_head),
+    ("c", post_without_body("/login", 5) + b"old=1"),
+    ("s", r401),
+])
+c.write(sys.argv[1] + "/249.http_auth_brute_force.head.attack.pcap")
+
+# ------------------------------------------------------------- 250 HEAD on API path
+# Runs with MMT_SEC_HTTP_DL_BODY_LIMIT=100. A HEAD on /api/meta answers 200
+# with Content-Length: 4096 and no body; a following GET on /api/name answers
+# with 20 body bytes. A HEAD response never carries a body, so nothing may be
+# counted; consuming 4096 bytes would count the GET exchange as body and
+# falsely alert.
+c = Capture(1701604000.0)
+r200_head = (b"HTTP/1.1 200 OK\r\nServer: nginx\r\n"
+             b"Content-Length: 4096\r\n\r\n")
+c.session(CLI, SRV, 49140, 80, [
+    ("c", req("/api/meta", method=b"HEAD")),
+    ("s", r200_head),
+    ("c", req("/api/name")),
+    ("s", resp(b"n" * 20)),
+])
+c.write(sys.argv[1] + "/250.http_large_download.head.benign.pcap")
+
+# ------------------------------------------------------------- 250 chunked under the limit
+# Runs with MMT_SEC_HTTP_DL_BODY_LIMIT=100. Three 30-byte chunks (90 decoded
+# body bytes) plus framing and a trailer, about 120 wire bytes after the
+# headers: counting the raw chunked stream would cross the limit, counting
+# only decoded body bytes must not.
+c = Capture(1701605000.0)
+ck_body = (b"1e\r\n" + b"a" * 30 + b"\r\n"
+           b"1e;lab=1\r\n" + b"b" * 30 + b"\r\n"
+           b"1E\r\n" + b"c" * 30 + b"\r\n"
+           b"0\r\nX-Lab: ok\r\n\r\n")
+r200_ck = (b"HTTP/1.1 200 OK\r\nServer: nginx\r\n"
+           b"Transfer-Encoding: CHUNKED\r\n\r\n" + ck_body)
+assert len(ck_body) > 100
+c.session(CLI, SRV, 49150, 80, [
+    ("c", req("/api/report")),
+    ("s", r200_ck),
+])
+c.write(sys.argv[1] + "/250.http_large_download.chunked.benign.pcap")
+
+# ------------------------------------------------------------- 250 chunked over the limit
+# Runs with MMT_SEC_HTTP_DL_BODY_LIMIT=100. Four 30-byte chunks (120 decoded
+# body bytes) segmented mid-size-line and mid-data, followed by a second small
+# exchange: the rule fires once on the decoded total, and the terminal chunk
+# resynchronizes the stream so the last response is parsed, not swallowed.
+c = Capture(1701606000.0)
+ck_big = (b"1e\r\n" + b"a" * 30 + b"\r\n"
+          b"1e\r\n" + b"b" * 30 + b"\r\n"
+          b"1e\r\n" + b"c" * 30 + b"\r\n"
+          b"1e\r\n" + b"d" * 30 + b"\r\n"
+          b"0\r\n\r\n")
+r200_ck_big = (b"HTTP/1.1 200 OK\r\nServer: nginx\r\n"
+               b"Transfer-Encoding: chunked\r\n\r\n" + ck_big)
+hdr_len = len(b"HTTP/1.1 200 OK\r\nServer: nginx\r\nTransfer-Encoding: chunked\r\n\r\n")
+c.session(CLI, SRV, 49160, 80, [
+    ("c", req("/api/dump") + req("/api/name")),
+    ("s", r200_ck_big[:hdr_len + 2]),          # inside the first size line
+    ("s", r200_ck_big[hdr_len + 2:hdr_len + 60]),  # inside the first chunk data
+    ("s", r200_ck_big[hdr_len + 60:]),
+    ("s", resp(b"n" * 20)),
+])
+c.write(sys.argv[1] + "/250.http_large_download.chunked.attack.pcap")
 
 print("ok")
