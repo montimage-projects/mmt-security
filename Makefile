@@ -816,6 +816,12 @@ check-dicom-blocks:
 check-rule-hooks:
 	@./check/check-rule-hooks.sh
 
+# excluding rules must not reorder the survivors: the alerts of several rules
+# firing on one packet are emitted in rule order
+check: check-rule-order
+check-rule-order: standalone sample_rules
+	@./check/check-rule-order.sh
+
 # the comparisons that compile_rule generates: numeric operations, strings (fork #31)
 check: check-expressions
 check-expressions: _prepare
