@@ -143,6 +143,18 @@ def attack_251(path):
     emit(path, packets)
 
 
+def attack_251_straddle(path):
+    """Four failures from CLIENT_A paced so that a window anchored at the
+    first failure (0.1 s) resets mid-burst: 0.1, 9.9, 10.2 and 10.8 s with the
+    env window 10 s. A tumbling window counts 2+2 and never alerts; the
+    sliding window holds three failures (9.9, 10.2, 10.8) at 10.8 s: exactly
+    one rule-251 alert."""
+    packets = []
+    for i, t in enumerate([0.100, 9.900, 10.200, 10.800]):
+        Flow(packets, CLIENT_A, 44000 + i, i).failed_login(t)
+    emit(path, packets)
+
+
 def benign_251(path):
     """Two failures from CLIENT_A (below threshold 3), then one failure far
     outside the 10 s window: no alert."""
@@ -247,6 +259,21 @@ def attack_254(path):
     emit(path, packets)
 
 
+def attack_254_coalesced(path):
+    """CLIENT_A, not in the env admin allow-list, sends a benign SELECT and a
+    CREATE ROLE as two complete Q messages coalesced in one TCP segment. The
+    plugin exposes only the first query_keyword of the packet (SELECT), so
+    only rule 254's payload scan sees the CREATE ROLE: one rule-254 alert."""
+    packets = []
+    f = Flow(packets, CLIENT_A, 48300, 0)
+    f.login(0.100)
+    f.csend(0.300, query("SELECT 1") + query("CREATE ROLE u2 LOGIN"))
+    f.ssend(0.301, command_complete("SELECT 1"))
+    f.ssend(0.302, command_complete("CREATE ROLE"))
+    f.ssend(0.303, ready())
+    emit(path, packets)
+
+
 def benign_254(path):
     """The same role administration from the admin-allow-listed ADMIN source,
     plus CREATE TABLE/SELECT from CLIENT_A: no alert."""
@@ -268,6 +295,7 @@ def main():
     out = Path(sys.argv[1] if len(sys.argv) > 1 else "check/pcap")
     out.mkdir(parents=True, exist_ok=True)
     attack_251(out / "plugin.251.auth-fail-burst.attack.pcap")
+    attack_251_straddle(out / "plugin.251.auth-fail-straddle.attack.pcap")
     benign_251(out / "plugin.251.auth-fail-burst.benign.pcap")
     attack_252_forbidden(out / "plugin.252.forbidden-user.attack.pcap")
     attack_252_nonallowlisted(out / "plugin.252.non-allowlisted.attack.pcap")
@@ -276,6 +304,7 @@ def main():
     attack_253_bytes(out / "plugin.253.bulk-copy-bytes.attack.pcap")
     benign_253(out / "plugin.253.bulk-copy.benign.pcap")
     attack_254(out / "plugin.254.role-admin.attack.pcap")
+    attack_254_coalesced(out / "plugin.254.role-admin-coalesced.attack.pcap")
     benign_254(out / "plugin.254.role-admin.benign.pcap")
 
 

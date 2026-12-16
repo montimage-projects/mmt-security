@@ -673,6 +673,8 @@ ISSUE103_RULE_STEMS := 251.postgresql_auth_failure_burst 252.postgresql_unexpect
 	253.postgresql_bulk_copy 254.postgresql_role_admin
 ISSUE103_RULE_SO := $(patsubst %,rules/%.so,$(ISSUE103_RULE_STEMS))
 ISSUE103_TEST_NAMES := plugin.251.auth-fail-burst.attack plugin.251.auth-fail-burst.benign \
+	plugin.251.auth-fail-straddle.attack \
+	plugin.254.role-admin-coalesced.attack \
 	plugin.252.forbidden-user.attack plugin.252.non-allowlisted.attack \
 	plugin.252.login.benign plugin.253.bulk-copy-rows.attack \
 	plugin.253.bulk-copy-bytes.attack plugin.253.bulk-copy.benign \
