@@ -71,8 +71,9 @@ static int  pg_writer_allow_count = 0;
 
 /* Reads one identifier part of s at *off: a double-quoted part ("" inside is a
    literal ") keeps its case, an unquoted [A-Za-z_][A-Za-z0-9_$]* part is
-   lower-cased. Writes the NUL-terminated normalized part into out and returns
-   its length, or 0 when no identifier starts at *off. */
+   lower-cased. Writes the NUL-terminated normalized part into out (truncated
+   to outlen - 1 bytes when the part is longer) and returns the number of
+   bytes actually stored, or 0 when no identifier starts at *off. */
 static uint32_t pg_sens_ident( const char *s, uint32_t slen, uint32_t *off, char *out, uint32_t outlen ){
 	uint32_t o = *off, w = 0;
 
@@ -112,7 +113,9 @@ static uint32_t pg_sens_ident( const char *s, uint32_t slen, uint32_t *off, char
 done:
 	if( w == 0 )
 		return 0;
-	out[w < outlen ? w : outlen - 1] = '\0';
+	if( w >= outlen )
+		w = outlen - 1;
+	out[w] = '\0';
 	*off = o;
 	return w;
 }
