@@ -367,6 +367,30 @@ def attack_256(path):
     emit(path, packets)
 
 
+def attack_256_evasion(path):
+    """CLIENT_C - outside the env writer allow-list - writes the configured
+    sensitive tables in shapes that are valid PostgreSQL yet evade a naive
+    qualified-name parse or the plugin's keyword extraction: whitespace and
+    comments around the dot of a schema-qualified name (PostgreSQL treats
+    comments as whitespace), and a leading block comment nested 18 deep -
+    past the plugin keyword extractor's nesting cap, so the packet proves
+    no query_keyword at all while the message type is still reported:
+    four rule-256 alerts (one per query)."""
+    packets = []
+    f = Flow(packets, CLIENT_C, 49500, 0)
+    f.login(0.100, user="appuser")
+    nested = "/*" * 18 + "*/" * 18  # one empty block comment nested 18 deep
+    for i, (sql, tag) in enumerate([
+            ("INSERT INTO public . app_users (name) VALUES ('x')", "INSERT 0 1"),
+            ("UPDATE public/*x*/./*y*/app_roles SET r = 1", "UPDATE 1"),
+            (nested + " INSERT INTO app_users (name) VALUES ('x')", "INSERT 0 1"),
+            ("DELETE FROM public . app_users WHERE id = 7", "DELETE 1")]):
+        f.csend(0.300 + i * 0.010, query(sql))
+        f.ssend(0.301 + i * 0.010, command_complete(tag))
+        f.ssend(0.302 + i * 0.010, ready())
+    emit(path, packets)
+
+
 def benign_256(path):
     """The same sensitive-table writes from the allow-listed writer CLIENT_A,
     plus a write to a non-sensitive table from the non-writer CLIENT_C: no
@@ -429,6 +453,7 @@ def main():
     attack_255_single(out / "plugin.255.auth-seq-single.attack.pcap")
     benign_255(out / "plugin.255.auth-seq.benign.pcap")
     attack_256(out / "plugin.256.sensitive-write.attack.pcap")
+    attack_256_evasion(out / "plugin.256.sensitive-write-evasion.attack.pcap")
     benign_256(out / "plugin.256.sensitive-write.benign.pcap")
     attack_257(out / "plugin.257.unexpected-copy.attack.pcap")
     benign_257(out / "plugin.257.unexpected-copy.benign.pcap")

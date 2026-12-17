@@ -683,6 +683,7 @@ ISSUE103_TEST_NAMES := plugin.251.auth-fail-burst.attack plugin.251.auth-fail-bu
 	plugin.254.role-admin.attack plugin.254.role-admin.benign \
 	plugin.255.auth-seq.attack plugin.255.auth-seq-single.attack \
 	plugin.255.auth-seq.benign plugin.256.sensitive-write.attack \
+	plugin.256.sensitive-write-evasion.attack \
 	plugin.256.sensitive-write.benign plugin.257.unexpected-copy.attack \
 	plugin.257.unexpected-copy.benign
 NAMES := $(filter-out $(ISSUE53_TEST_NAMES) $(ISSUE103_TEST_NAMES),$(sort $(patsubst check/pcap/%.pcap,%, $(wildcard check/pcap/*.pcap))))
