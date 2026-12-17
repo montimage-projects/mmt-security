@@ -79,7 +79,7 @@ make -j1 compile_rule sample_rules > "$TMP/settle.log" 2>&1 || {
 
 # sample_rules includes conditional rules 233-240 when the effective plugin
 # directory passed by the Makefile has libmmt_tcpip and the three protocol
-# plugin libraries, and conditional rules 251-254 when it has libmmt_tcpip
+# plugin libraries, and conditional rules 251-257 when it has libmmt_tcpip
 # and the PostgreSQL plugin library. Mirror the Makefile's file tests here
 # so the "every rule" legs expect the same set sample_rules plans.
 PLUGIN_DIR=${1:-}
@@ -96,7 +96,7 @@ if [ -n "$PLUGIN_DIR" ]; then
 	for so in libmmt_tcpip.so mmtp_postgresql_example.so; do
 		[ -f "$PLUGIN_DIR/$so" ] || issue103_present=0
 	done
-	[ "$issue103_present" -eq 1 ] && ISSUE103_RULE_COUNT=4
+	[ "$issue103_present" -eq 1 ] && ISSUE103_RULE_COUNT=7
 fi
 # dep_probe.xml is added in the STATIC_LINK leg below, so count the stock
 # rules at the point of use rather than once here.
