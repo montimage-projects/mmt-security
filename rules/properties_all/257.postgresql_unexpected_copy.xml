@@ -29,7 +29,8 @@
      ignored). IMPORTANT: an empty or unset list disables the rule - with no configured export
      sources nothing can alert, so the rule stays silent until the deployment names its
      exporters. The rule is stateless apart from the allow-list parsed at load. Alerts carry
-     ip.src, ip.dst, ip.client_addr, tcp.src_port and tcp.dest_port of the CopyOutResponse.
+     ip.src, ip.dst, ip.client_addr, ip.server_addr and POSTGRESQL_EXAMPLE.copyout_response of
+     the CopyOutResponse.
 
      Look-alikes and evasions: pg_dump, ETL and reporting exports alert unless their host is in
      the copy allow-list - narrow the list or keep rule 253's volume thresholds for them. COPY

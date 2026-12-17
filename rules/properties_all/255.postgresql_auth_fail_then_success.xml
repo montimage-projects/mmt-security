@@ -40,8 +40,8 @@
      adapt to the deployment's expected retry behaviour (minimum 1 makes a single failure then
      success alert). The table tracks 4096 client addresses per thread with oldest-seen eviction
      and each client keeps at most 64 timestamps, so per-client memory stays bounded. Alerts carry
-     ip.src, ip.dst, ip.client_addr, tcp.src_port and tcp.dest_port of the AuthenticationOk that
-     completes the sequence.
+     ip.src, ip.dst, ip.client_addr, ip.server_addr and POSTGRESQL_EXAMPLE.auth_result of
+     the AuthenticationOk that completes the sequence.
 
      Look-alikes and evasions: a user who genuinely mistypes a password several times before
      succeeding crosses the threshold from one address; raise the minimum or add the host to

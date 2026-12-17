@@ -37,7 +37,7 @@
      invalid entries ignored); an empty list means NO source is an authorized writer, so every
      matching write alerts - set the writer hosts before relying on a nonempty sensitive list.
      Every INSERT/UPDATE/DELETE to a sensitive table from another IPv4 client alerts once per
-     packet. Alerts carry ip.src, ip.dst, ip.client_addr, tcp.src_port, tcp.dest_port and
+     packet. Alerts carry ip.src, ip.dst, ip.client_addr, POSTGRESQL_EXAMPLE.query_keyword and
      tcp.payload_len - never query text.
 
      Look-alikes and evasions: application migrations and ORM tooling that legitimately write the
