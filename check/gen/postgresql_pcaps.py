@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate deterministic PostgreSQL check captures for rules 251-254.
+"""Generate deterministic PostgreSQL check captures for rules 251-257.
 
 Usage: python3 check/gen/postgresql_pcaps.py OUTPUT_DIR
        (needs scapy)
@@ -207,8 +207,9 @@ def copy_to(flow, t, rows, row_bytes=12):
 
 
 def attack_253_rows(path):
-    """COPY TO with 150 rows (over the env row threshold 100) in small CopyData
-    payloads far below the byte threshold: one rule-253 alert."""
+    """COPY TO with 150 rows, exactly the env row threshold 150, in small
+    CopyData payloads far below the byte threshold: the inclusive >=
+    comparison makes exactly-threshold alert - one rule-253 alert."""
     packets = []
     f = Flow(packets, CLIENT_A, 47000, 0)
     f.login(0.100)
@@ -217,9 +218,10 @@ def attack_253_rows(path):
 
 
 def attack_253_bytes(path):
-    """COPY TO whose server-to-client CopyData crosses the env byte threshold
-    2048 (8 payloads of 400 bytes = 3200) while its 8 rows stay below the env
-    row threshold 10000: one rule-253 alert."""
+    """COPY TO whose server-to-client CopyData reaches exactly the env byte
+    threshold 3200 (8 payloads of 400 bytes) while its 8 rows stay below the
+    env row threshold 10000: the inclusive >= comparison makes
+    exactly-threshold alert - one rule-253 alert."""
     packets = []
     f = Flow(packets, CLIENT_A, 47100, 0)
     f.login(0.100)
@@ -308,6 +310,105 @@ def benign_254(path):
     emit(path, packets)
 
 
+def attack_255(path):
+    """Two failed logins from CLIENT_A then a successful appuser login, all
+    inside the configured 10 s window (env minimum 2 failures): exactly one
+    rule-255 alert. The two failures stay below rule 251's default
+    threshold."""
+    packets = []
+    for i in range(2):
+        Flow(packets, CLIENT_A, 44000 + i, i).failed_login(0.100 + i * 0.500)
+    f = Flow(packets, CLIENT_A, 44200, 5)
+    f.login(1.300, user="appuser")
+    emit(path, packets)
+
+
+def attack_255_single(path):
+    """One failed login from CLIENT_A then a successful appuser login inside
+    the window, with the env minimum lowered to 1 failure: exactly one
+    rule-255 alert."""
+    packets = []
+    Flow(packets, CLIENT_A, 44100, 0).failed_login(0.100)
+    f = Flow(packets, CLIENT_A, 44200, 5)
+    f.login(0.800, user="appuser")
+    emit(path, packets)
+
+
+def benign_255(path):
+    """Sequences that never reach the configured minimum 2 inside the 10 s
+    window: a single failure then a success (one failure below the minimum),
+    and two failures spaced 20 s apart - outside the window of each other -
+    before a later success: no rule-255 alert."""
+    packets = []
+    Flow(packets, CLIENT_A, 44000, 0).failed_login(0.100)
+    f = Flow(packets, CLIENT_A, 44200, 5)
+    f.login(0.800, user="appuser")
+    for i, t in enumerate([5.000, 25.000]):
+        Flow(packets, CLIENT_B, 45000 + i, 10 + i).failed_login(t)
+    g = Flow(packets, CLIENT_B, 45200, 15)
+    g.login(25.800, user="appuser")
+    emit(path, packets)
+
+
+def attack_256(path):
+    """CLIENT_C - outside the env writer allow-list - writes the configured
+    sensitive tables with INSERT, UPDATE and DELETE in three simple-query
+    messages: three rule-256 alerts (one per query)."""
+    packets = []
+    f = Flow(packets, CLIENT_C, 49000, 0)
+    f.login(0.100, user="appuser")
+    for i, (sql, tag) in enumerate([
+            ("INSERT INTO app_users (name) VALUES ('x')", "INSERT 0 1"),
+            ("UPDATE app_roles SET r = 1", "UPDATE 1"),
+            ("DELETE FROM app_users WHERE id = 7", "DELETE 1")]):
+        f.csend(0.300 + i * 0.010, query(sql))
+        f.ssend(0.301 + i * 0.010, command_complete(tag))
+        f.ssend(0.302 + i * 0.010, ready())
+    emit(path, packets)
+
+
+def benign_256(path):
+    """The same sensitive-table writes from the allow-listed writer CLIENT_A,
+    plus a write to a non-sensitive table from the non-writer CLIENT_C: no
+    rule-256 alert."""
+    packets = []
+    f = Flow(packets, CLIENT_A, 49100, 0)
+    f.login(0.100, user="appuser")
+    for i, (sql, tag) in enumerate([
+            ("INSERT INTO app_users (name) VALUES ('x')", "INSERT 0 1"),
+            ("UPDATE app_roles SET r = 1", "UPDATE 1")]):
+        f.csend(0.300 + i * 0.010, query(sql))
+        f.ssend(0.301 + i * 0.010, command_complete(tag))
+        f.ssend(0.302 + i * 0.010, ready())
+    g = Flow(packets, CLIENT_C, 49200, 1)
+    g.login(0.500, user="appuser")
+    g.csend(0.600, query("DELETE FROM other_table WHERE id = 1"))
+    g.ssend(0.601, command_complete("DELETE 1"))
+    g.ssend(0.602, ready())
+    emit(path, packets)
+
+
+def attack_257(path):
+    """CLIENT_C - outside the env copy allow-list - logs in and runs a small
+    COPY TO (3 rows, far below rule 253's defaults): exactly one rule-257
+    alert and no incidental rule-252/253 alert."""
+    packets = []
+    f = Flow(packets, CLIENT_C, 49300, 0)
+    f.login(0.100, user="appuser")
+    copy_to(f, 0.300, 3)
+    emit(path, packets)
+
+
+def benign_257(path):
+    """The same small COPY TO toward the copy-allow-listed CLIENT_A: no
+    rule-257 alert (and below rule 253's thresholds)."""
+    packets = []
+    f = Flow(packets, CLIENT_A, 49400, 0)
+    f.login(0.100, user="appuser")
+    copy_to(f, 0.300, 3)
+    emit(path, packets)
+
+
 def main():
     out = Path(sys.argv[1] if len(sys.argv) > 1 else "check/pcap")
     out.mkdir(parents=True, exist_ok=True)
@@ -324,6 +425,13 @@ def main():
     attack_254_coalesced(out / "plugin.254.role-admin-coalesced.attack.pcap")
     attack_254_comment(out / "plugin.254.role-admin-comment.attack.pcap")
     benign_254(out / "plugin.254.role-admin.benign.pcap")
+    attack_255(out / "plugin.255.auth-seq.attack.pcap")
+    attack_255_single(out / "plugin.255.auth-seq-single.attack.pcap")
+    benign_255(out / "plugin.255.auth-seq.benign.pcap")
+    attack_256(out / "plugin.256.sensitive-write.attack.pcap")
+    benign_256(out / "plugin.256.sensitive-write.benign.pcap")
+    attack_257(out / "plugin.257.unexpected-copy.attack.pcap")
+    benign_257(out / "plugin.257.unexpected-copy.benign.pcap")
 
 
 if __name__ == "__main__":
