@@ -412,6 +412,25 @@ def benign_256(path):
     emit(path, packets)
 
 
+def truncation_256(path):
+    """Regression capture for the over-long qualified-name truncation (the
+    env file configures a sensitive table name of three 63-byte components,
+    191 normalized bytes - over the 127-byte documented total, so it is
+    ignored): CLIENT_C, outside the writer allow-list, writes the table
+    named by only the first two components (a63.b63, 127 bytes). That is a
+    different, non-configured table; an implementation that truncates the
+    configured name into its two-part prefix would alert here - no alert."""
+    a = "a" * 63
+    b = "b" * 63
+    packets = []
+    f = Flow(packets, CLIENT_C, 49600, 0)
+    f.login(0.100, user="appuser")
+    f.csend(0.300, query("INSERT INTO %s.%s (name) VALUES ('x')" % (a, b)))
+    f.ssend(0.301, command_complete("INSERT 0 1"))
+    f.ssend(0.302, ready())
+    emit(path, packets)
+
+
 def attack_257(path):
     """CLIENT_C - outside the env copy allow-list - logs in and runs a small
     COPY TO (3 rows, far below rule 253's defaults): exactly one rule-257
@@ -455,6 +474,7 @@ def main():
     attack_256(out / "plugin.256.sensitive-write.attack.pcap")
     attack_256_evasion(out / "plugin.256.sensitive-write-evasion.attack.pcap")
     benign_256(out / "plugin.256.sensitive-write.benign.pcap")
+    truncation_256(out / "plugin.256.truncation.pcap")
     attack_257(out / "plugin.257.unexpected-copy.attack.pcap")
     benign_257(out / "plugin.257.unexpected-copy.benign.pcap")
 
