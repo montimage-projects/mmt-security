@@ -77,7 +77,7 @@ rm -f "$B"/mmt_sec_standalone "$B"/mmt_sec_server "$B"/compile_rule \
 # plugins (the three issue53 ones and the issue103 PostgreSQL one): SDK
 # plugins such as libmmt_tcpip.so stay constant across both legs, so the
 # signature change isolates the protocol-plugin exposure/removal. Keeping
-# mmtp_postgresql_example.so out also keeps rules 251-254 unbuilt, so the
+# mmtp_postgresql_example.so out also keeps rules 251-257 unbuilt, so the
 # reverse leg's `find -newer` count stays the shipped-rule total.
 shopt -s nullglob
 for f in "$PLUGIN_DIR"/*.so; do

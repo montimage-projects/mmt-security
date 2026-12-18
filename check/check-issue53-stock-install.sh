@@ -106,7 +106,7 @@ skip_lines(){ # log-name
 }
 
 skip_lines_pg(){ # log-name
-	grep -c -F '[SKIP] rules 251-254: required MMT-DPI plugin libraries are not installed' \
+	grep -c -F '[SKIP] rules 251-257: required MMT-DPI plugin libraries are not installed' \
 		"$TMP/make.$1.log" || true
 }
 

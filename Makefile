@@ -665,12 +665,14 @@ ISSUE53_TEST_NAMES := plugin.233.modbus-unauth-write.attack \
 	plugin.240.mqtt-publish-injection.attack \
 	plugin.240.mqtt-publish-injection.benign \
 	plugin.modbus-polling.benign plugin.mqtt-benign.benign
-# Rules 251-254 depend on the PostgreSQL plugin in the same way rules 233-240
+# Rules 251-257 depend on the PostgreSQL plugin in the same way rules 233-240
 # depend on the Modbus, S7comm and MQTT plugins (see the comment above
 # ISSUE53_RULE_STEMS): they compile only when mmt_dpi.h was generated while the
 # plugin was visible, and their generated .so is pruned once the plugin is gone.
 ISSUE103_RULE_STEMS := 251.postgresql_auth_failure_burst 252.postgresql_unexpected_login \
-	253.postgresql_bulk_copy 254.postgresql_role_admin
+	253.postgresql_bulk_copy 254.postgresql_role_admin \
+	255.postgresql_auth_fail_then_success 256.postgresql_sensitive_table_write \
+	257.postgresql_unexpected_copy
 ISSUE103_RULE_SO := $(patsubst %,rules/%.so,$(ISSUE103_RULE_STEMS))
 ISSUE103_TEST_NAMES := plugin.251.auth-fail-burst.attack plugin.251.auth-fail-burst.benign \
 	plugin.251.auth-fail-straddle.attack \
@@ -678,7 +680,12 @@ ISSUE103_TEST_NAMES := plugin.251.auth-fail-burst.attack plugin.251.auth-fail-bu
 	plugin.252.forbidden-user.attack plugin.252.non-allowlisted.attack \
 	plugin.252.login.benign plugin.253.bulk-copy-rows.attack \
 	plugin.253.bulk-copy-bytes.attack plugin.253.bulk-copy.benign \
-	plugin.254.role-admin.attack plugin.254.role-admin.benign
+	plugin.254.role-admin.attack plugin.254.role-admin.benign \
+	plugin.255.auth-seq.attack plugin.255.auth-seq-single.attack \
+	plugin.255.auth-seq.benign plugin.256.sensitive-write.attack \
+	plugin.256.sensitive-write-evasion.attack \
+	plugin.256.sensitive-write.benign plugin.257.unexpected-copy.attack \
+	plugin.257.unexpected-copy.benign
 NAMES := $(filter-out $(ISSUE53_TEST_NAMES) $(ISSUE103_TEST_NAMES),$(sort $(patsubst check/pcap/%.pcap,%, $(wildcard check/pcap/*.pcap))))
 ISSUE53_REQUIRED_PLUGIN_SO := libmmt_tcpip.so mmtp_modbus_example.so \
 	mmtp_s7comm_ext_example.so mmtp_mqtt_ext_example.so
@@ -686,7 +693,7 @@ ISSUE103_REQUIRED_PLUGIN_SO := libmmt_tcpip.so mmtp_postgresql_example.so
 # MMT_DPI_EFFECTIVE_PLUGINS_DIR is computed once near the top of this file;
 # reusing it here keeps the rows make check runs tied to exactly the plugin
 # directory whose *.so content invalidates the build.
-# Going back to stock cannot rebuild the eight rules - their .xml stays in
+# Going back to stock cannot rebuild the fifteen rules - their .xml stays in
 # rules/properties_all/, never under rules/ - so their stale .so files would
 # sit in rules/ forever, where the runtime scanner loads them and copy_files
 # ships them although the regenerated header no longer knows their attribute
@@ -729,7 +736,7 @@ endif
 --issue53-rules: $(ISSUE53_RULE_TARGETS) | --prune-issue53-rules
 	@:
 
-# Same entry point for rules 251-254 (PostgreSQL plugin).
+# Same entry point for rules 251-257 (PostgreSQL plugin).
 .PHONY: --issue103-rules
 --issue103-rules: $(ISSUE103_RULE_TARGETS) | --prune-issue103-rules
 	@:
@@ -756,7 +763,7 @@ _prepare: compile_rule standalone sample_rules $(ISSUE53_RULE_TARGETS) $(ISSUE10
 $(ISSUE53_RULE_SO): rules/%.so: rules/properties_all/%.xml compile_rule $(FLAVOR_DEP)
 	$(QUIET) ./$(MAIN_GEN_PLUGIN) rules/$*.so rules/properties_all/$*.xml $(if $(RULE_GCC_ARGS),"$(RULE_GCC_ARGS)")
 
-# Same compile path for rules 251-254 (PostgreSQL plugin).
+# Same compile path for rules 251-257 (PostgreSQL plugin).
 $(ISSUE103_RULE_SO): rules/%.so: rules/properties_all/%.xml compile_rule $(FLAVOR_DEP)
 	$(QUIET) ./$(MAIN_GEN_PLUGIN) rules/$*.so rules/properties_all/$*.xml $(if $(RULE_GCC_ARGS),"$(RULE_GCC_ARGS)")
 
@@ -773,12 +780,12 @@ ifneq ($(ISSUE53_PLUGINS_PRESENT),1)
 	done
 endif
 
-# Prune the generated rules/*.so of rules 251-254 once the PostgreSQL plugin is
+# Prune the generated rules/*.so of rules 251-257 once the PostgreSQL plugin is
 # gone (see --prune-issue53-rules above).
 .PHONY: --prune-issue103-rules
 --prune-issue103-rules:
 ifneq ($(ISSUE103_PLUGINS_PRESENT),1)
-	@echo "[SKIP] rules 251-254: required MMT-DPI plugin libraries are not installed"
+	@echo "[SKIP] rules 251-257: required MMT-DPI plugin libraries are not installed"
 	$(QUIET) for so in $(ISSUE103_RULE_SO); do \
 		if [ -f "$$so" ]; then echo "[PRUNE] $$so"; $(RM) "$$so"; fi; \
 	done
@@ -811,7 +818,7 @@ _check.%: _print.% check/expect/%.csv check/pcap/%.pcap
 # plugin rule alerted; other rows keep their exact expected ids
 # grep exits 1 when nothing matches (no alert of these rules): not an error
 	$(QUIET) bash -c 'ids=$$(grep -v "^$$" /tmp/mmt-security-expect-rule-id.csv | paste -sd "|"); \
-		case "$*" in plugin.*) [ -z "$$ids" ] || ids="233|234|235|236|237|238|239|240|251|252|253|254" ;; esac; \
+		case "$*" in plugin.*) [ -z "$$ids" ] || ids="233|234|235|236|237|238|239|240|251|252|253|254|255|256|257" ;; esac; \
 		if [ -z "$$ids" ]; then cp /tmp/mmt-security-res.csv /tmp/mmt-security-result.csv; \
 		else grep -E "^($$ids)," /tmp/mmt-security-res.csv > /tmp/mmt-security-result.csv; [ $$? -le 1 ]; fi'
 	$(QUIET) wc -l /tmp/mmt-security-expect.csv
