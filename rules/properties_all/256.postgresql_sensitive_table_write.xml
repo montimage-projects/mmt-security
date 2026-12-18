@@ -29,16 +29,21 @@
      surround the dot of a qualified name, as PostgreSQL allows (a comment is whitespace);
      unquoted parts compare case-insensitively, quoted parts keep their case, and a
      configured qualified entry (schema.table) must match the whole qualified name while
-     an unqualified entry matches the final component. Nothing is copied or exported -
-     only the verdict leaves the function; SQL text and table identifiers never appear
-     in alerts. The scan of a packet is gated on POSTGRESQL_EXAMPLE.message_type, which
+     an unqualified entry matches the final component. Names are stored and compared
+     component-wise, never as one truncated dotted string; a normalized component is at
+     most 63 bytes, a name at most 8 components and 127 normalized bytes in all - an
+     over-long configured entry warns and is ignored, an over-long name in a query fails
+     closed for that statement. Nothing is copied or exported - only the verdict leaves
+     the function; SQL text and table identifiers never appear in alerts. The scan of a packet is gated on POSTGRESQL_EXAMPLE.message_type, which
      the plugin reports for the first complete typed message that ends in the segment
      without inspecting query text - never on query_keyword, whose extractor caps nested
      block comments: a deeply nested leading comment would otherwise close the gate and
      hide the write from the scanner.
 
      Rule logic: MMT_SEC_PG_SENSITIVE_TABLES is a comma-separated list of table names (at most
-     64 entries of 127 bytes, whitespace trimmed); an empty or unset list disables the rule -
+     64 entries, whitespace trimmed; each normalized component at most 63 bytes, at most 8
+     dot-separated components, at most 127 normalized bytes in all - an over-long entry warns
+     once and is ignored); an empty or unset list disables the rule -
      nothing is configured sensitive, so nothing can alert. MMT_SEC_PG_WRITER_ALLOWLIST is a
      comma-separated list of IPv4 addresses allowed to write those tables (at most 32 entries,
      invalid entries ignored); an empty list means NO source is an authorized writer, so every
@@ -71,21 +76,28 @@
 #include <arpa/inet.h>
 
 #define PG_SENS_TABLES_MAX 64
-#define PG_SENS_NAME_LEN 128
-#define PG_SENS_PART_LEN 64
+#define PG_SENS_NAME_LEN 128  /* a normalized dotted name is at most 127 bytes */
+#define PG_SENS_PART_LEN 64   /* one normalized component is at most 63 bytes */
+#define PG_SENS_PARTS_MAX 8   /* a qualified name is at most 8 components */
 #define PG_SENS_WRITER_MAX 32
 
-static char pg_sensitive[PG_SENS_TABLES_MAX][PG_SENS_NAME_LEN];
+/* Configured entries are stored component-wise - never as one dotted string -
+   so no truncated name is ever built or compared: pg_sensitive[i] holds the
+   pg_sensitive_parts[i] normalized components of entry i. */
+static char pg_sensitive[PG_SENS_TABLES_MAX][PG_SENS_PARTS_MAX][PG_SENS_PART_LEN];
+static int  pg_sensitive_parts[PG_SENS_TABLES_MAX];
 static int  pg_sensitive_count = 0;
 static uint32_t pg_writer_allow[PG_SENS_WRITER_MAX];
 static int  pg_writer_allow_count = 0;
 
 /* Reads one identifier part of s at *off: a double-quoted part ("" inside is a
    literal ") keeps its case, an unquoted [A-Za-z_][A-Za-z0-9_$]* part is
-   lower-cased. Writes the NUL-terminated normalized part into out (truncated
-   to outlen - 1 bytes when the part is longer) and returns the number of
-   bytes actually stored, or 0 when no identifier starts at *off. */
-static uint32_t pg_sens_ident( const char *s, uint32_t slen, uint32_t *off, char *out, uint32_t outlen ){
+   lower-cased. Writes the NUL-terminated normalized part into out and
+   returns its full normalized length, or 0 when no identifier starts at
+   *off. A part longer than outlen - 1 bytes sets *overflow: the stored text
+   is a prefix that must never be used as a comparison key. */
+static uint32_t pg_sens_ident( const char *s, uint32_t slen, uint32_t *off, char *out, uint32_t outlen,
+                               int *overflow ){
 	uint32_t o = *off, w = 0;
 
 	if( o < slen && s[o] == '"' ){
@@ -124,44 +136,50 @@ static uint32_t pg_sens_ident( const char *s, uint32_t slen, uint32_t *off, char
 done:
 	if( w == 0 )
 		return 0;
+	out[w < outlen ? w : outlen - 1] = '\0';
 	if( w >= outlen )
-		w = outlen - 1;
-	out[w] = '\0';
+		*overflow = 1;
 	*off = o;
 	return w;
 }
 
 static void em_pg_sens_skip_junk( const uint8_t *q, uint32_t qlen, uint32_t *off );
 
-/* Reads a possibly qualified table name (part[.part]...) at *off into the
-   NUL-terminated normalized dotted name and its normalized final component.
-   Returns the number of parts read, or 0 when no identifier is there.
+/* Reads a possibly qualified table name (part[.part]...) at *off into
+   comp[0..*nparts), one normalized component per entry of comp (at most
+   maxcomp). Returns the number of components read, or 0 when no identifier
+   is there. The whole syntactically valid name is consumed even when it is
+   over the documented limits; *overflow is then set - a component longer
+   than PG_SENS_PART_LEN - 1 normalized bytes, more than maxcomp components,
+   or a dotted normalized name longer than PG_SENS_NAME_LEN - 1 bytes - and
+   the caller must fail closed rather than compare a truncated name.
    PostgreSQL treats a comment as whitespace and allows whitespace around
    the dot of a qualified name, so both are skipped speculatively around
    each dot; when no dot follows, the name ends at the identifier and the
    skipped bytes are not consumed. */
 static int pg_sens_table( const char *s, uint32_t slen, uint32_t *off,
-                          char *name, uint32_t nlen, char *last, uint32_t llen ){
-	uint32_t o = *off, w = 0;
+                          char comp[][PG_SENS_PART_LEN], int maxcomp,
+                          int *nparts, int *overflow ){
+	uint32_t o = *off, total = 0;
 	char part[PG_SENS_PART_LEN];
 	int parts = 0;
 
 	for( ;; ){
-		uint32_t plen = pg_sens_ident( s, slen, &o, part, sizeof( part ) );
+		uint32_t plen = pg_sens_ident( s, slen, &o, part, sizeof( part ), overflow );
 		uint32_t dot;
 		if( plen == 0 )
 			return 0;
-		if( w != 0 && w + 1 < nlen )
-			name[w++] = '.';
-		if( w + plen < nlen ){
-			memcpy( name + w, part, plen );
-			w += plen;
-		}
-		snprintf( last, llen, "%s", part );
+		if( parts < maxcomp && plen < PG_SENS_PART_LEN )
+			memcpy( comp[parts], part, plen + 1 );
+		else
+			*overflow = 1;
 		parts++;
+		total += plen + ( parts > 1 ? 1 : 0 ); /* the dots between parts */
+		if( total > PG_SENS_NAME_LEN - 1 )
+			*overflow = 1;
 		dot = o;
 		em_pg_sens_skip_junk( (const uint8_t *) s, slen, &dot );
-		if( dot < slen && s[dot] == '.' && parts < 8 ){
+		if( dot < slen && s[dot] == '.' ){
 			dot++;
 			em_pg_sens_skip_junk( (const uint8_t *) s, slen, &dot );
 			o = dot;
@@ -169,7 +187,7 @@ static int pg_sens_table( const char *s, uint32_t slen, uint32_t *off,
 		}
 		break;
 	}
-	name[w < nlen ? w : nlen - 1] = '\0';
+	*nparts = parts;
 	*off = o;
 	return parts;
 }
@@ -182,7 +200,8 @@ void on_load(){
 	pg_sensitive_count = 0;
 	if( str != NULL && *str != '\0' ){
 		uint32_t off;
-		char name[PG_SENS_NAME_LEN], last[PG_SENS_PART_LEN];
+		char comp[PG_SENS_PARTS_MAX][PG_SENS_PART_LEN];
+		int nparts, overflow;
 		/* An exactly sized mutable copy: a fixed-size buffer would silently
 		   truncate a long valid configuration and leave its trailing
 		   sensitive tables unguarded. */
@@ -201,10 +220,21 @@ void on_load(){
 					continue;
 				/* normalize the configured entry like a parsed table name */
 				off = 0;
+				nparts = 0;
+				overflow = 0;
 				if( pg_sens_table( tok, (uint32_t) strlen( tok ), &off,
-				                   name, sizeof( name ), last, sizeof( last ) ) > 0
+				                   comp, PG_SENS_PARTS_MAX, &nparts, &overflow ) > 0
 				 && off == (uint32_t) strlen( tok ) ){
-					snprintf( pg_sensitive[pg_sensitive_count], PG_SENS_NAME_LEN, "%s", name );
+					if( overflow ){
+						mmt_warn( "Rule 256: ignored sensitive-table entry \"%s\": over the limits"
+						          " (a component at most %d bytes, at most %d components,"
+						          " at most %d bytes in all)",
+						          tok, PG_SENS_PART_LEN - 1, PG_SENS_PARTS_MAX, PG_SENS_NAME_LEN - 1 );
+						continue;
+					}
+					memcpy( pg_sensitive[pg_sensitive_count], comp,
+					        (size_t) nparts * PG_SENS_PART_LEN );
+					pg_sensitive_parts[pg_sensitive_count] = nparts;
 					pg_sensitive_count++;
 				}
 			}
@@ -339,8 +369,8 @@ static inline int em_pg_sens_ci_word( const uint8_t *p, uint32_t avail, const ch
    copied or exported. */
 static int em_pg_sens_write_query( const uint8_t *q, uint32_t qlen ){
 	uint32_t off = 0, u;
-	char name[PG_SENS_NAME_LEN], last[PG_SENS_PART_LEN];
-	int i;
+	char comp[PG_SENS_PARTS_MAX][PG_SENS_PART_LEN];
+	int nparts = 0, overflow = 0, i;
 
 	em_pg_sens_skip_junk( q, qlen, &off );
 	if( em_pg_sens_ci_word( q + off, qlen - off, "INSERT", &u )
@@ -379,14 +409,21 @@ static int em_pg_sens_write_query( const uint8_t *q, uint32_t qlen ){
 
 	em_pg_sens_skip_junk( q, qlen, &off );
 	if( pg_sens_table( (const char *) q, qlen, &off,
-	                   name, sizeof( name ), last, sizeof( last ) ) == 0 )
-		return 0;
+	                   comp, PG_SENS_PARTS_MAX, &nparts, &overflow ) == 0
+	 || overflow )
+		return 0; /* an over-long name fails closed: never compared truncated */
 	for( i = 0; i < pg_sensitive_count; i++ ){
-		if( strchr( pg_sensitive[i], '.' ) != NULL ){
-			if( strcmp( pg_sensitive[i], name ) == 0 )
+		if( pg_sensitive_parts[i] == 1 ){
+			if( strcmp( pg_sensitive[i][0], comp[nparts - 1] ) == 0 )
 				return 1;
-		}else if( strcmp( pg_sensitive[i], last ) == 0 )
-			return 1;
+		}else if( pg_sensitive_parts[i] == nparts ){
+			int j;
+			for( j = 0; j < nparts; j++ )
+				if( strcmp( pg_sensitive[i][j], comp[j] ) != 0 )
+					break;
+			if( j == nparts )
+				return 1;
+		}
 	}
 	return 0;
 }

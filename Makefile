@@ -684,6 +684,7 @@ ISSUE103_TEST_NAMES := plugin.251.auth-fail-burst.attack plugin.251.auth-fail-bu
 	plugin.255.auth-seq.attack plugin.255.auth-seq-single.attack \
 	plugin.255.auth-seq.benign plugin.256.sensitive-write.attack \
 	plugin.256.sensitive-write-evasion.attack \
+	plugin.256.truncation \
 	plugin.256.sensitive-write.benign plugin.257.unexpected-copy.attack \
 	plugin.257.unexpected-copy.benign
 NAMES := $(filter-out $(ISSUE53_TEST_NAMES) $(ISSUE103_TEST_NAMES),$(sort $(patsubst check/pcap/%.pcap,%, $(wildcard check/pcap/*.pcap))))
@@ -865,6 +866,12 @@ check-properties-all:
 check: check-dicom-blocks
 check-dicom-blocks:
 	@./check/dicom-blocks.sh -I $(MMT_DPI_DIR)/include
+# rule 256's configured/parsed sensitive-table name limits: the embedded C is
+# compiled and driven directly, so this check runs with or without the
+# PostgreSQL plugin (issue #115)
+check: check-pg-sens-name-len
+check-pg-sens-name-len:
+	@./check/pg_sens_name_len.sh
 
 # no rule may define on_load/on_unload as static: dlsym() would not find them
 check-rule-hooks:
