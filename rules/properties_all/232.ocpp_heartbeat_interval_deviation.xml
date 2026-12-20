@@ -1,0 +1,316 @@
+<beginning>
+<!-- Detection Rule 232: OCPP 1.6-J Heartbeat interval persistently deviating from the interval the central system instructed
+     Needs the OCPP 1.6-J protocol plugin `ocpp_example` (id 993) of mmt-plugin-generator
+     installed in the probe's MMT-DPI plugin folder when mmt-security is built (`make gen_dpi` lists
+     the protocols that mmt-dpi loads), and in the probe at run time. The plugin registers its
+     protocol under the upper-cased label, OCPP_EXAMPLE, which mmt-security matches case-sensitively.
+
+     Signal: a charge point whose Heartbeat CALLs stay persistently SLOWER than the interval the
+     central system instructed for its connection - the `interval` of the BootNotification answer
+     (OCPP 1.6 section 4.6), updated when a ChangeConfiguration of key "HeartbeatInterval" is
+     accepted. Catches a charge point that quietly stops heartbeating at the instructed rate (a
+     fading or compromised device, or a MiTM delaying Heartbeats), which the rate-based flooding
+     rule 230 cannot see.
+
+     Logic: one stateful session per TCP connection, keyed by its two endpoints in a fixed order
+     (the BootNotification answer and the ChangeConfiguration request travel CS->CP while the
+     Heartbeat CALLs travel CP->CS, so a one-directional key could never correlate them; this
+     differs from rule 230's one-directional (ip.src, tcp.src_port) key, which is sufficient there
+     because rule 230 only ever looks at CP->CS Heartbeat CALLs). The instructed interval is parsed
+     from the plugin's raw payload JSON - the plugin exposes no typed attribute for it - with small
+     bounded scanners that fail open on anything malformed. A Heartbeat whose delta from the
+     previous one exceeds instructed * (1 + MMT_SEC_OCPP_HB_DEV_TOLERANCE) counts as a deviation;
+     when MMT_SEC_OCPP_HB_DEV_CONSECUTIVE consecutive deviations accumulate, one alert is emitted
+     and a reported flag keeps the rule silent until a compliant Heartbeat resets the episode.
+     Only the too-slow direction deviates here: too-fast Heartbeats are rule 230's flood domain
+     and leave this rule silent.
+
+     Look-alikes / fail-open: a capture that starts midstream (no BootNotification answer seen)
+     leaves the session silent; a charge point that reconnects (new source port) starts a fresh
+     session whose interval is unknown until its next BootNotification answer; a Rejected or
+     Unsupported ChangeConfiguration, or an answer whose unique_id does not match the pending
+     CALL, leaves the interval unchanged; jitter within the tolerance never alerts.
+
+     Evasions: by design a flood (too-fast Heartbeats) evades this rule - rule 230 covers it; a
+     deviation just under the tolerance, or spread over many connections each below the
+     consecutive count, evades it; a MiTM rewriting the instructed interval itself is not
+     detected (the rule trusts the interval it observes).
+
+     Settings (read by on_load; invalid values keep the defaults):
+     MMT_SEC_OCPP_HB_DEV_TOLERANCE (double, default 0.2, valid > 0 and < 1) - 20% absorbs
+     scheduling jitter and the whole-second granularity of meta.utime without hiding a real
+     deviation; MMT_SEC_OCPP_HB_DEV_CONSECUTIVE (int, default 3, valid 1..64) - three consecutive
+     deviations require a persistent change, not one late Heartbeat.
+
+     Alert attributes: the instructed and observed interval NUMBERS cannot appear in the alert -
+     the plugin exposes no typed attribute carrying them (gap: an upstream plugin attribute for
+     the BootNotification interval and the ChangeConfiguration key/value/status would let the
+     rule export them; the upstream issue is not filed here, peer repositories are read-only).
+     The alert carries the rule id, both endpoints (ip.src, ip.dst, tcp.src_port, tcp.dest_port)
+     and the message evidence (OCPP_EXAMPLE.message_type_id, action, unique_id); the raw payload
+     JSON is kept out of alerts with #mmt_no_export. OCPP over IPv4/TCP, as the plugin. -->
+<embedded_functions><![CDATA[
+#include <sys/time.h>
+
+#define OCPP_HBI_SLOTS 4096
+#define OCPP_HBI_PROBES 8
+#define OCPP_HBI_UID_LEN 64
+#define OCPP_HBI_PAYLOAD_MAX 1024
+
+struct ocpp_hbi_slot {
+	uint32_t ip_a, ip_b;     /* the connection's two endpoints, in a fixed order */
+	uint16_t port_a, port_b;
+	uint8_t  used;
+	uint8_t  reported;       /* an alert was emitted for the current episode */
+	uint8_t  deviations;     /* consecutive too-slow Heartbeats */
+	uint32_t instructed;     /* instructed interval, seconds; 0 = unknown */
+	uint32_t pending;        /* ChangeConfiguration value awaiting its answer; 0 = none */
+	char     pending_uid[OCPP_HBI_UID_LEN];
+	time_t   last_hb;        /* whole second of the last Heartbeat CALL; 0 = none */
+	time_t   last_seen;
+};
+
+/* one table per thread: mmt-probe hands all packets of a flow to the same thread */
+static __thread struct ocpp_hbi_slot ocpp_hbi_table[OCPP_HBI_SLOTS];
+static double   ocpp_hbi_tolerance   = 0.2;
+static uint32_t ocpp_hbi_consecutive = 3;
+
+void on_load(){
+	const char *str = getenv("MMT_SEC_OCPP_HB_DEV_TOLERANCE");
+	if( str != NULL ){
+		double v = atof( str );
+		if( v > 0 && v < 1 )
+			ocpp_hbi_tolerance = v;
+	}
+	str = getenv("MMT_SEC_OCPP_HB_DEV_CONSECUTIVE");
+	if( str != NULL ){
+		int v = atoi( str );
+		if( v >= 1 && v <= 64 )
+			ocpp_hbi_consecutive = (uint32_t) v;
+	}
+}
+
+void on_unload(){
+}
+
+/* OCPP_EXAMPLE.payload reaches an embedded function as a copy of the plugin's
+   mmt_binary_var_data_t: a uint32 length (host byte order) then up to 1024
+   payload bytes, not NUL-terminated (src/lib/dpi_message_t.h, MMT_BINARY_VAR_DATA;
+   gen_code.c declares the argument const char *). Returns the payload bytes and
+   sets *n, or NULL when the attribute is absent or its length is implausible. */
+static const uint8_t *em_ocpp_hbi_payload( const char *payload, uint32_t *n ){
+	uint32_t len;
+	if( payload == NULL )
+		return NULL;
+	memcpy( &len, payload, sizeof( len ) );
+	if( len == 0 || len > OCPP_HBI_PAYLOAD_MAX )
+		return NULL;
+	*n = len;
+	return (const uint8_t *) payload + sizeof( len );
+}
+
+/* skips JSON whitespace at d[*off], bounded by n */
+static void em_ocpp_hbi_ws( const uint8_t *d, uint32_t n, uint32_t *off ){
+	while( *off < n && (d[*off] == ' ' || d[*off] == '\t'
+	                 || d[*off] == '\r' || d[*off] == '\n') )
+		(*off) ++;
+}
+
+/* finds the member "key" of a flat JSON object in d[0..n) and sets *off to the
+   first byte of its value; returns 0 when absent. Bounded scan; a key text
+   inside a string value can false-positive, which only misreads a malformed
+   payload (fail open). */
+static int em_ocpp_hbi_member( const uint8_t *d, uint32_t n, const char *key, uint32_t *off ){
+	uint32_t i, j, klen = (uint32_t) strlen( key );
+	for( i = 0; i + klen + 2 <= n; i++ ){
+		if( d[i] != '"' || memcmp( d + i + 1, key, klen ) != 0
+		 || d[i + 1 + klen] != '"' )
+			continue;
+		j = i + 2 + klen;
+		em_ocpp_hbi_ws( d, n, &j );
+		if( j >= n || d[j] != ':' )
+			continue;
+		j ++;
+		em_ocpp_hbi_ws( d, n, &j );
+		*off = j;
+		return 1;
+	}
+	return 0;
+}
+
+/* reads an unsigned integer at d[off..n) into *val; returns 0 when there are
+   no digits or the value is absurd (fail open) */
+static int em_ocpp_hbi_number( const uint8_t *d, uint32_t n, uint32_t off, uint32_t *val ){
+	uint32_t v = 0, digits = 0;
+	while( off < n && d[off] >= '0' && d[off] <= '9' ){
+		v = v * 10 + (uint32_t)( d[off] - '0' );
+		if( v > 1000000 )
+			return 0;
+		off ++;
+		digits ++;
+	}
+	if( digits == 0 )
+		return 0;
+	*val = v;
+	return 1;
+}
+
+/* copies the JSON string at d[off..n) into out (NUL-terminated, at most
+   out_size - 1 bytes); returns 0 when it is not a well-formed string */
+static int em_ocpp_hbi_string( const uint8_t *d, uint32_t n, uint32_t off,
+                               char *out, uint32_t out_size ){
+	uint32_t len = 0;
+	if( off >= n || d[off] != '"' )
+		return 0;
+	off ++;
+	while( off < n && d[off] != '"' ){
+		if( len + 1 < out_size )
+			out[len ++] = (char) d[off];
+		off ++;
+	}
+	if( off >= n )
+		return 0; /* unterminated */
+	out[len] = '\0';
+	return 1;
+}
+
+/* Dispatches one OCPP_EXAMPLE message of a connection: learns the instructed
+   Heartbeat interval (BootNotification answer, accepted ChangeConfiguration),
+   tracks Heartbeat timing, and returns 1 only on the Heartbeat CALL that
+   completes a persistent too-slow deviation episode. Every other message
+   returns 0 - the rule fails open on any absent or malformed input. */
+static inline int em_ocpp_hb_interval( const char *ip_src, const char *ip_dst,
+                                       double src_port, double dst_port, const void *utime,
+                                       double msg_type, const char *action, const char *unique_id,
+                                       const char *payload ){
+	uint32_t ip1, ip2, h, i, n, off, val;
+	uint16_t p1 = (uint16_t) src_port, p2 = (uint16_t) dst_port;
+	time_t now;
+	const uint8_t *data;
+	char buf[OCPP_HBI_UID_LEN];
+	struct ocpp_hbi_slot *s = NULL, *oldest = NULL;
+
+	if( ip_src == NULL || ip_dst == NULL || utime == NULL || action == NULL )
+		return 0;
+	memcpy( &ip1, ip_src, sizeof( ip1 ) );
+	memcpy( &ip2, ip_dst, sizeof( ip2 ) );
+	now = ((const struct timeval *) utime)->tv_sec;
+
+	/* key the session by the connection's two endpoints in a fixed order, so
+	   the CS->CP messages (BootNotification answer, ChangeConfiguration CALL)
+	   and the CP->CS Heartbeat CALLs of one connection share one slot */
+	if( ip1 > ip2 || (ip1 == ip2 && p1 > p2) ){
+		uint32_t ti = ip1; ip1 = ip2; ip2 = ti;
+		uint16_t tp = p1; p1 = p2; p2 = tp;
+	}
+
+	h = (ip1 * 2654435761u) ^ ((uint32_t) p1 * 40503u)
+	  ^ (ip2 * 2246822519u) ^ ((uint32_t) p2 * 3266489917u);
+	for( i = 0; i < OCPP_HBI_PROBES; i++ ){
+		struct ocpp_hbi_slot *c = &ocpp_hbi_table[ (h + i) % OCPP_HBI_SLOTS ];
+		if( c->used && c->ip_a == ip1 && c->port_a == p1
+		 && c->ip_b == ip2 && c->port_b == p2 ){
+			s = c;
+			break;
+		}
+		if( oldest == NULL || !c->used || (oldest->used && c->last_seen < oldest->last_seen) )
+			oldest = c;
+	}
+	if( s == NULL ){
+		/* new connection, or one evicted earlier: take a free or the least recent slot */
+		s = oldest;
+		memset( s, 0, sizeof( *s ) );
+		s->used = 1;
+		s->ip_a = ip1; s->port_a = p1;
+		s->ip_b = ip2; s->port_b = p2;
+	}
+	s->last_seen = now;
+
+	if( msg_type == 3 && strcmp( action, "BootNotification" ) == 0 ){
+		/* the central system's answer instructs the Heartbeat interval */
+		data = em_ocpp_hbi_payload( payload, &n );
+		if( data == NULL )
+			return 0;
+		if( em_ocpp_hbi_member( data, n, "interval", &off )
+		 && em_ocpp_hbi_number( data, n, off, &val ) && val > 0 )
+			s->instructed = val;
+		return 0;
+	}
+	if( msg_type == 2 && strcmp( action, "ChangeConfiguration" ) == 0 ){
+		/* a CALL asking for a new HeartbeatInterval: remember it until the
+		   answer says whether the charge point accepted it */
+		uint32_t koff, voff;
+		char key[OCPP_HBI_UID_LEN], value[OCPP_HBI_UID_LEN];
+		data = em_ocpp_hbi_payload( payload, &n );
+		if( data == NULL )
+			return 0;
+		if( em_ocpp_hbi_member( data, n, "key", &koff )
+		 && em_ocpp_hbi_string( data, n, koff, key, sizeof( key ) )
+		 && strcmp( key, "HeartbeatInterval" ) == 0
+		 && em_ocpp_hbi_member( data, n, "value", &voff )
+		 && em_ocpp_hbi_string( data, n, voff, value, sizeof( value ) )
+		 && em_ocpp_hbi_number( (const uint8_t *) value, (uint32_t) strlen( value ), 0, &val )
+		 && val > 0 ){
+			s->pending = val;
+			if( unique_id != NULL ){
+				strncpy( s->pending_uid, unique_id, OCPP_HBI_UID_LEN - 1 );
+				s->pending_uid[OCPP_HBI_UID_LEN - 1] = '\0';
+			}else
+				s->pending_uid[0] = '\0';
+		}
+		return 0;
+	}
+	if( msg_type == 3 && strcmp( action, "ChangeConfiguration" ) == 0 ){
+		/* the answer of the pending CALL: apply the new interval only when
+		   the charge point accepted it; anything else leaves it unchanged */
+		uint32_t new_interval = s->pending;
+		if( new_interval == 0 || unique_id == NULL
+		 || strcmp( unique_id, s->pending_uid ) != 0 )
+			return 0;
+		s->pending = 0;
+		s->pending_uid[0] = '\0';
+		data = em_ocpp_hbi_payload( payload, &n );
+		if( data == NULL )
+			return 0;
+		if( em_ocpp_hbi_member( data, n, "status", &off )
+		 && em_ocpp_hbi_string( data, n, off, buf, sizeof( buf ) )
+		 && strcmp( buf, "Accepted" ) == 0 ){
+			s->instructed = new_interval;
+			s->deviations = 0;
+			s->reported = 0;
+		}
+		return 0;
+	}
+	if( msg_type == 2 && strcmp( action, "Heartbeat" ) == 0 ){
+		double delta;
+		if( s->instructed == 0 || s->last_hb == 0 ){
+			s->last_hb = now;
+			return 0;
+		}
+		delta = (double)( now - s->last_hb );
+		s->last_hb = now;
+		/* only too-slow Heartbeats deviate here: a too-fast one is the
+		   flooding of rule 230, which this rule must stay silent on */
+		if( delta > (double) s->instructed * (1.0 + ocpp_hbi_tolerance) ){
+			if( s->deviations < 255 )
+				s->deviations ++;
+			if( s->deviations >= ocpp_hbi_consecutive && !s->reported ){
+				s->reported = 1;
+				s->deviations = 0;
+				return 1;
+			}
+		}else{
+			s->deviations = 0;
+			s->reported = 0;
+		}
+	}
+	return 0;
+}
+]]></embedded_functions>
+
+<property property_id="232" type_property="ATTACK"
+     description="OCPP 1.6-J Heartbeat interval persistently slower than the interval the central system instructed for the connection (tolerance MMT_SEC_OCPP_HB_DEV_TOLERANCE, default 0.2; MMT_SEC_OCPP_HB_DEV_CONSECUTIVE consecutive deviations, default 3)">
+    <event description="OCPP Heartbeat CALL persistently slower than the instructed interval"
+        boolean_expression="((ip.src != ip.dst) &amp;&amp; ((tcp.dest_port &gt; 0) &amp;&amp; (#em_ocpp_hb_interval(ip.src, ip.dst, tcp.src_port, tcp.dest_port, meta.utime, OCPP_EXAMPLE.message_type_id, OCPP_EXAMPLE.action, OCPP_EXAMPLE.unique_id, #mmt_no_export(OCPP_EXAMPLE.payload)) == 1)))"/>
+</property>
+</beginning>

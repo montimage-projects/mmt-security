@@ -3,10 +3,14 @@
 # A rule that is not listed must raise no alert (every rule of rules/ is loaded).
 # With no settings, the alerts must also be those of expect/<capture>.csv.
 
-# the defaults: 10 Heartbeats / 10 s, 32 A, 22000 W
+# the defaults: 10 Heartbeats / 10 s, 32 A, 22000 W, HB deviation tolerance 0.2 / 3 consecutive
 ocpp_230_heartbeat_flood | - | 230=3
 ocpp_231_charging_limit  | - | 231=3
 ocpp_benign              | - |
+ocpp_232_jitter          | - |
+ocpp_232_deviation       | - | 232=1
+ocpp_232_changeconfig    | - |
+ocpp_232_flood           | - | 230=1
 
 # each setting changes the alerts (on_load must be found by dlsym: no `static`)
 ocpp_230_heartbeat_flood | MMT_SEC_OCPP_HEARTBEAT_LIMIT=40 |
@@ -15,7 +19,14 @@ ocpp_benign              | MMT_SEC_OCPP_HEARTBEAT_WINDOW_S=30 | 230=1
 ocpp_231_charging_limit  | MMT_SEC_OCPP_MAX_CURRENT_A=100 | 231=1
 ocpp_231_charging_limit  | MMT_SEC_OCPP_MAX_POWER_W=40000 | 231=2
 ocpp_benign              | MMT_SEC_OCPP_HEARTBEAT_LIMIT=5 MMT_SEC_OCPP_MAX_CURRENT_A=12 MMT_SEC_OCPP_MAX_POWER_W=10000 | 230=3 231=4
+ocpp_232_jitter          | MMT_SEC_OCPP_HB_DEV_TOLERANCE=0.05 | 232=3
+ocpp_232_deviation       | MMT_SEC_OCPP_HB_DEV_CONSECUTIVE=6 |
+ocpp_232_deviation       | MMT_SEC_OCPP_HB_DEV_CONSECUTIVE=2 | 232=1
+ocpp_232_changeconfig    | MMT_SEC_OCPP_HB_DEV_TOLERANCE=0.03 | 232=1
 
 # invalid values keep the defaults
 ocpp_230_heartbeat_flood | MMT_SEC_OCPP_HEARTBEAT_LIMIT=abc MMT_SEC_OCPP_HEARTBEAT_WINDOW_S=-5 | 230=3
 ocpp_231_charging_limit  | MMT_SEC_OCPP_MAX_CURRENT_A=0 MMT_SEC_OCPP_MAX_POWER_W=abc | 231=3
+ocpp_232_deviation       | MMT_SEC_OCPP_HB_DEV_TOLERANCE=abc MMT_SEC_OCPP_HB_DEV_CONSECUTIVE=-5 | 232=1
+ocpp_232_deviation       | MMT_SEC_OCPP_HB_DEV_TOLERANCE=0 MMT_SEC_OCPP_HB_DEV_CONSECUTIVE=0 | 232=1
+ocpp_232_deviation       | MMT_SEC_OCPP_HB_DEV_TOLERANCE=2 MMT_SEC_OCPP_HB_DEV_CONSECUTIVE=100 | 232=1

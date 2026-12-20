@@ -411,12 +411,13 @@ A rule can use the attributes of a protocol that an MMT-DPI plugin adds (a `.so`
 ./compile_rule rules/230.ocpp_heartbeat_flood.so rules/properties_all/230.ocpp_heartbeat_flood.xml
 ```
 
-Example: rules 230 and 231 use the OCPP 1.6-J plugin `ocpp_example` (mmt-plugin-generator `examples/ocpp`):
+Example: rules 230, 231 and 232 use the OCPP 1.6-J plugin `ocpp_example` (mmt-plugin-generator `examples/ocpp`):
 
 | Rule | Detects | Settings (environment) |
 |---|---|---|
 | `230.ocpp_heartbeat_flood.xml` | a charge point session (`ip.src`, `tcp.src_port`) sending more than LIMIT Heartbeat CALLs within WINDOW seconds; reported once per window | `MMT_SEC_OCPP_HEARTBEAT_LIMIT` (10), `MMT_SEC_OCPP_HEARTBEAT_WINDOW_S` (10) |
 | `231.ocpp_charging_limit.xml` | a SetChargingProfile CALL whose first limit is above the site maximum | `MMT_SEC_OCPP_MAX_CURRENT_A` (32), `MMT_SEC_OCPP_MAX_POWER_W` (22000) |
+| `232.ocpp_heartbeat_interval_deviation.xml` | a charge point connection whose Heartbeat CALLs stay persistently slower than the interval the central system instructed (BootNotification answer, accepted ChangeConfiguration of `HeartbeatInterval`); one alert per deviation episode | `MMT_SEC_OCPP_HB_DEV_TOLERANCE` (0.2), `MMT_SEC_OCPP_HB_DEV_CONSECUTIVE` (3) |
 
 The settings are read by the rule's `on_load()`. The engine finds `on_load` and `on_unload` with `dlsym()`, so they must not be `static` (a `static` hook is never called and its settings are ignored); `make check` runs `check/check-rule-hooks.sh`, which fails on a rule XML that defines either as `static`.
 
@@ -425,16 +426,20 @@ Detection limits:
 - Rule 230 counts per TCP session (`ip.src`, `tcp.src_port`): a flood spread over many connections, with at most LIMIT Heartbeats on each, is not flagged.
 - Rule 230's window is in whole seconds: it starts at the whole second of a session's first Heartbeat (`meta.utime`'s `tv_sec`) and a Heartbeat whose second is WINDOW or more later starts the next one, so a window lasts between WINDOW - 1 and WINDOW seconds from its first Heartbeat (about 9 to 10 s at the default).
 - Rule 231 checks only the first `chargingSchedulePeriod` (the plugin's `charging_limit_x10`): a SetChargingProfile whose first period is within the maximum and a later one above it is not flagged.
+- Rule 232 keys a session by the connection's two endpoints in a fixed order, not one-directionally like rule 230: the BootNotification answer and the ChangeConfiguration request travel CS→CP while the Heartbeat CALLs travel CP→CS, so a one-directional key could never correlate them. A charge point that reconnects (new source port) starts a fresh session whose interval is unknown until its next BootNotification answer.
+- Rule 232 learns the instructed interval from the plugin's raw payload JSON — the plugin exposes no typed attribute for it — with small bounded scanners that fail open on anything malformed: the `interval` of a BootNotification CALLRESULT, and the value of a ChangeConfiguration CALL of key `HeartbeatInterval` applied only when its CALLRESULT (matched by `unique_id`) answers `Accepted`. A capture that starts midstream, a Rejected/Unsupported ChangeConfiguration, or an answer with another `unique_id` leaves the interval unchanged (fail open).
+- Rule 232 alerts only on persistently too-SLOW Heartbeats: a Heartbeat whose delta from the previous one exceeds instructed × (1 + `MMT_SEC_OCPP_HB_DEV_TOLERANCE`) counts as a deviation, and `MMT_SEC_OCPP_HB_DEV_CONSECUTIVE` consecutive deviations emit one alert; a reported flag then keeps the rule silent until a compliant Heartbeat resets the episode. Too-fast Heartbeats are rule 230's flood domain and leave rule 232 silent. The defaults are conservative: a 20% tolerance absorbs scheduling jitter and the whole-second granularity of `meta.utime` without hiding a real deviation, and three consecutive deviations require a persistent change, not one late Heartbeat.
+- The instructed and observed interval numbers of rule 232 cannot appear as alert attributes (the plugin has no typed attribute carrying them; an upstream plugin attribute for them is a documented gap, not filed here). Its alerts carry the rule id, both endpoints and the message evidence (`OCPP_EXAMPLE.message_type_id`, `action`, `unique_id`), and the raw payload JSON is kept out of alerts with `#mmt_no_export`.
 
-Both rules also reference `ip.src`, `ip.dst`, `tcp.src_port` and `tcp.dest_port` in their event (`(ip.src != ip.dst)`, `(tcp.dest_port > 0)`, the usual idiom of the sample rules), so that each alert carries the two endpoints; an alert only contains the attributes its event uses, and a consumer such as a SOAR needs the addresses to attribute or block. The rules therefore match OCPP over IPv4/TCP.
+All these rules also reference `ip.src`, `ip.dst`, `tcp.src_port` and `tcp.dest_port` in their event (`(ip.src != ip.dst)`, `(tcp.dest_port > 0)`, the usual idiom of the sample rules), so that each alert carries the two endpoints; an alert only contains the attributes its event uses, and a consumer such as a SOAR needs the addresses to attribute or block. The rules therefore match OCPP over IPv4/TCP.
 
 With mmt-probe, `security.ignore-remain-flow = true` (the default) skips every rule on the rest of a flow once any rule has raised an alert on it. On a flood where a TCP-level rule (for example 56, SYN flooding) fires first on each connection, rule 230 is then never evaluated; set it to `false`, or exclude those rules, where application-level alerts matter.
 
-Synthetic captures in `check/pcap-plugin/` (written by `check/pcap-plugin/gen_ocpp_pcaps.py`, scapy) check both rules, at the defaults and with each setting, against `check/pcap-plugin/cases` and `check/pcap-plugin/expect/`. `make check` cannot run them, since a stock build cannot compile these rules. With the plugin installed in the MMT-DPI plugin folder:
+Synthetic captures in `check/pcap-plugin/` (written by `check/pcap-plugin/gen_ocpp_pcaps.py`, scapy) check the three rules, at the defaults and with each setting, against `check/pcap-plugin/cases` and `check/pcap-plugin/expect/`. `make check` cannot run them, since a stock build cannot compile these rules; it instead runs `check/ocpp_hb_interval.sh`, a gcc unit harness that drives rule 232's embedded C directly and so runs with or without the plugin. With the plugin installed in the MMT-DPI plugin folder:
 
 ```sh
 make -j1                        # adding the plugin triggers the DPI-dependent rebuild
-check/pcap-plugin/run.sh        # compiles rules/*.xml, 230 and 231, runs every case
+check/pcap-plugin/run.sh        # compiles rules/*.xml, 230, 231 and 232, runs every case
 git checkout src/dpi/mmt_dpi.h  # back to the stock protocol table
 ```
 
@@ -443,8 +448,12 @@ git checkout src/dpi/mmt_dpi.h  # back to the stock protocol table
 | `ocpp_230_heartbeat_flood` | CP A: 30 Heartbeats every 250 ms; CP B: 60 every 250 ms (two windows); CP C: 5 every 60 s | 230 × 3 (A once, B twice) |
 | `ocpp_231_charging_limit` | SetChargingProfile at 10, 90, 32, 32.1 and 16 A and at 22000 and 30000 W, each answered | 231 × 3 (90 A, 32.1 A, 30000 W) |
 | `ocpp_benign` | a normal CP over 10 min (Boot, Authorize, StatusNotification, a Heartbeat every 60 s, SetChargingProfile at 0, 10, 16 and 32 A and at 11000 and 22000 W); a CP at exactly 10 Heartbeats in 2.25 s; a CP at 1 Heartbeat per second for 20 s | none, from any rule |
+| `ocpp_232_jitter` | a CP told interval 60 heartbeating with ±5 s jitter (deltas 65, 65, 65, 55 repeated) | none; 232 × 3 with `MMT_SEC_OCPP_HB_DEV_TOLERANCE=0.05` |
+| `ocpp_232_deviation` | a CP told interval 60 heartbeating every 120 s (6 Heartbeats) | 232 × 1 (the 4th Heartbeat); none with `MMT_SEC_OCPP_HB_DEV_CONSECUTIVE=6` |
+| `ocpp_232_changeconfig` | a CP told interval 60, then an accepted ChangeConfiguration to 30, then Heartbeats every 31 s | none; 232 × 1 with `MMT_SEC_OCPP_HB_DEV_TOLERANCE=0.03` (proves the new interval was applied) |
+| `ocpp_232_flood` | a CP told interval 60 then 30 Heartbeats every 250 ms | 230 × 1, 232 silent |
 
-These pass with mmt-dpi 1.10.3 (`6a0afb46`) and the plugin from mmt-plugin-generator `f8ade97` (`examples/ocpp`, built with the generator's compile and link flags against the 1.10.3 headers).
+The first three captures pass with mmt-dpi 1.10.3 (`6a0afb46`) and the plugin from mmt-plugin-generator `f8ade97` (`examples/ocpp`, built with the generator's compile and link flags against the 1.10.3 headers). The four `ocpp_232_*` captures ship `cases` rows whose alert counts `run.sh` asserts when it is hand-run with the plugin installed; they have no `expect/` CSVs, which only a real plugin run can produce, so `run.sh` skips the CSV diff for them.
 
 Measured on the Federated OCPP 1.6 Intrusion Detection Dataset (Zenodo record 14887131, CC-BY-4.0) with mmt-dpi 1.10.2 (`8e6faf4`), this branch's base (`a78a4fd`), mmt-probe `fbf0c3d` and the plugin from mmt-plugin-generator `220adc1` (retested at `73aa717` with mmt-dpi `main` `b89d409`, mmt-probe `1e00441` and the plugin from mmt-plugin-generator `f8ade97`: same alerts per rule):
 

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Write the synthetic OCPP 1.6-J captures of check/pcap-plugin/pcap/.
 
-They exercise rules 230 (rules/properties_all/230.ocpp_heartbeat_flood.xml) and
-231 (rules/properties_all/231.ocpp_charging_limit.xml), which need the OCPP
-plugin `ocpp_example` of mmt-plugin-generator (doc/rule.md, section 7).
+They exercise rules 230 (rules/properties_all/230.ocpp_heartbeat_flood.xml),
+231 (rules/properties_all/231.ocpp_charging_limit.xml) and 232
+(rules/properties_all/232.ocpp_heartbeat_interval_deviation.xml), which need
+the OCPP plugin `ocpp_example` of mmt-plugin-generator (doc/rule.md, section 7).
 
 Each charge point (CP) session is one TCP connection to the central system
 (CS) 10.0.0.1:9000: the three-way handshake, the WebSocket opening handshake
@@ -203,6 +204,81 @@ def benign(path):
     write(path, [n, d, e])
 
 
+def hb_interval_jitter(path):
+    """Rule 232 at the defaults (tolerance 0.2, 3 consecutive deviations): a CP
+    told interval 60 heartbeating with +/-5 s jitter (deltas 65, 65, 65, 55
+    repeated): every delta is within 60 * 1.2 = 72 s, no alert. With
+    MMT_SEC_OCPP_HB_DEV_TOLERANCE=0.05 (threshold 63 s) each group of three
+    65 s deltas alerts: 3 alerts."""
+    s = Session("10.0.0.41", 50030, T0 + 1.0, 8)
+    s.call("cp", T0 + 1.5, "BootNotification",
+           '{"chargePointVendor":"Example","chargePointModel":"AC22"}',
+           '{"status":"Accepted","currentTime":"2023-11-14T22:13:21Z","interval":60}')
+    t = T0 + 100.5
+    s.heartbeat(t)
+    for d in (65, 65, 65, 55, 65, 65, 65, 55, 65, 65, 65):
+        t += d
+        s.heartbeat(t)
+    s.close(t + 10)
+    write(path, [s])
+
+
+def hb_interval_deviation(path):
+    """Rule 232 at the defaults: a CP told interval 60 heartbeating every
+    120 s (clearly slower): the 3rd consecutive too-slow delta alerts once
+    (the 4th Heartbeat); the reported flag then keeps the rule silent. With
+    MMT_SEC_OCPP_HB_DEV_CONSECUTIVE=6 no alert (only 5 deltas occur), with
+    MMT_SEC_OCPP_HB_DEV_CONSECUTIVE=2 still one alert (the 3rd Heartbeat)."""
+    s = Session("10.0.0.42", 50031, T0 + 1.0, 9)
+    s.call("cp", T0 + 1.5, "BootNotification",
+           '{"chargePointVendor":"Example","chargePointModel":"AC22"}',
+           '{"status":"Accepted","currentTime":"2023-11-14T22:13:21Z","interval":60}')
+    t = T0 + 10.5
+    for _ in range(6):
+        s.heartbeat(t)
+        t += 120
+    s.close(t)
+    write(path, [s])
+
+
+def hb_interval_changeconfig(path):
+    """Rule 232: a CP told interval 60, then the CS changes HeartbeatInterval
+    to 30 (ChangeConfiguration CALL, Accepted CALLRESULT) and the CP heartbeats
+    every 31 s: within the default tolerance of the new interval, no alert.
+    With MMT_SEC_OCPP_HB_DEV_TOLERANCE=0.03 (threshold 30.9 s) the 31 s deltas
+    deviate and alert once - which also proves the new interval was applied
+    (against the old 60 s they would stay compliant)."""
+    s = Session("10.0.0.43", 50032, T0 + 1.0, 10)
+    s.call("cp", T0 + 1.5, "BootNotification",
+           '{"chargePointVendor":"Example","chargePointModel":"AC22"}',
+           '{"status":"Accepted","currentTime":"2023-11-14T22:13:21Z","interval":60}')
+    s.heartbeat(T0 + 70.5)
+    s.heartbeat(T0 + 130.5)
+    s.call("cs", T0 + 131.5, "ChangeConfiguration",
+           '{"key":"HeartbeatInterval","value":"30"}', '{"status":"Accepted"}')
+    t = T0 + 161.5
+    for _ in range(5):
+        s.heartbeat(t)
+        t += 31
+    s.close(t)
+    write(path, [s])
+
+
+def hb_interval_flood(path):
+    """Rule 230 as today, rule 232 silent: a CP told interval 60 then flooding
+    a Heartbeat every 250 ms (30 CALLs): rule 230 alerts once (the 11th
+    Heartbeat); the sub-second deltas are within rule 232's tolerance, so rule
+    232 stays silent - too-fast Heartbeats are rule 230's domain."""
+    s = Session("10.0.0.44", 50033, T0 + 1.0, 11)
+    s.call("cp", T0 + 1.5, "BootNotification",
+           '{"chargePointVendor":"Example","chargePointModel":"AC22"}',
+           '{"status":"Accepted","currentTime":"2023-11-14T22:13:21Z","interval":60}')
+    for i in range(30):
+        s.heartbeat(T0 + 10.5 + 0.25 * i)
+    s.close(T0 + 20)
+    write(path, [s])
+
+
 def main():
     out = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "pcap")
@@ -210,6 +286,10 @@ def main():
     heartbeat_flood(os.path.join(out, "ocpp_230_heartbeat_flood.pcap"))
     charging_limit(os.path.join(out, "ocpp_231_charging_limit.pcap"))
     benign(os.path.join(out, "ocpp_benign.pcap"))
+    hb_interval_jitter(os.path.join(out, "ocpp_232_jitter.pcap"))
+    hb_interval_deviation(os.path.join(out, "ocpp_232_deviation.pcap"))
+    hb_interval_changeconfig(os.path.join(out, "ocpp_232_changeconfig.pcap"))
+    hb_interval_flood(os.path.join(out, "ocpp_232_flood.pcap"))
 
 
 if __name__ == "__main__":

@@ -873,6 +873,13 @@ check: check-pg-sens-name-len
 check-pg-sens-name-len:
 	@./check/pg_sens_name_len.sh
 
+# rule 232's instructed-vs-observed Heartbeat interval logic: the embedded C is
+# compiled and driven directly, so this check runs with or without the OCPP
+# plugin (issue #117)
+check: check-ocpp-hb-interval
+check-ocpp-hb-interval:
+	@./check/ocpp_hb_interval.sh
+
 # no rule may define on_load/on_unload as static: dlsym() would not find them
 check-rule-hooks:
 	@./check/check-rule-hooks.sh
