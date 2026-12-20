@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs the OCPP plugin rules 230 and 231 on the synthetic captures of
+# Runs the OCPP plugin rules 230, 231 and 232 on the synthetic captures of
 # check/pcap-plugin/pcap/ (written by gen_ocpp_pcaps.py) and checks the alerts
 # against check/pcap-plugin/cases and check/pcap-plugin/expect/.
 #
@@ -10,12 +10,12 @@
 #
 # A stock build has no OCPP_EXAMPLE protocol and cannot compile these rules,
 # so `make check` does not run this. RULES_XML_DIR (default
-# rules/properties_all) is where the two rule XMLs are read from.
+# rules/properties_all) is where the three rule XMLs are read from.
 set -u
 cd "$(dirname "$0")/../.."
 here=check/pcap-plugin
 xml_dir=${RULES_XML_DIR:-rules/properties_all}
-ocpp_rules="230.ocpp_heartbeat_flood 231.ocpp_charging_limit"
+ocpp_rules="230.ocpp_heartbeat_flood 231.ocpp_charging_limit 232.ocpp_heartbeat_interval_deviation"
 
 die() { echo "run.sh: $*" >&2; exit 2; }
 
