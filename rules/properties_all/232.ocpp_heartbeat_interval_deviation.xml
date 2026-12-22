@@ -52,9 +52,11 @@
      rule 230 is excluded, that range is detected by no rule. A constant rate just below F may
      exceed rule 230's limit only in some windows (its window is in whole seconds). A too-fast
      episode reported before a flood starts is a separate event, so both rules then alert on the
-     connection, one for each. With mmt-probe's security.ignore-remain-flow = true, an alert of this
-     rule skips rule 230 on the rest of the flow, and an earlier alert of another rule skips this
-     one.
+     connection, one for each. The same happens once at the start of a flood whose pauses of F or
+     more reach the consecutive count before its window passes LIMIT: small bursts a few seconds
+     apart, only just over rule 230's limit, or MMT_SEC_OCPP_HB_DEV_CONSECUTIVE = 1. With
+     mmt-probe's security.ignore-remain-flow = true, an alert of this rule skips rule 230 on the
+     rest of the flow, and an earlier alert of another rule skips this one.
 
      Settings (read by on_load; invalid values keep the defaults):
      MMT_SEC_OCPP_HB_DEV_TOLERANCE (double, default 0.2, valid > 0 and < 1), both directions - 20%
