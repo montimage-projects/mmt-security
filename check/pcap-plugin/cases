@@ -4,6 +4,8 @@
 # With no settings, the alerts must also be those of expect/<capture>.csv.
 
 # the defaults: 10 Heartbeats / 10 s, 32 A, 22000 W, HB deviation tolerance 0.2 / 3 consecutive
+# (both directions). Rule 232 owns too-fast Heartbeats down to window / limit (1 s), rule 230
+# the floods: each row below names which of the two fires.
 ocpp_230_heartbeat_flood | - | 230=3
 ocpp_231_charging_limit  | - | 231=3
 ocpp_benign              | - |
@@ -11,6 +13,9 @@ ocpp_232_jitter          | - |
 ocpp_232_deviation       | - | 232=1
 ocpp_232_changeconfig    | - |
 ocpp_232_flood           | - | 230=1
+ocpp_232_fast            | - | 232=1
+ocpp_232_interval_update | - |
+ocpp_232_burst_flood     | - | 230=4
 
 # each setting changes the alerts (on_load must be found by dlsym: no `static`)
 ocpp_230_heartbeat_flood | MMT_SEC_OCPP_HEARTBEAT_LIMIT=40 |
@@ -23,6 +28,10 @@ ocpp_232_jitter          | MMT_SEC_OCPP_HB_DEV_TOLERANCE=0.05 | 232=3
 ocpp_232_deviation       | MMT_SEC_OCPP_HB_DEV_CONSECUTIVE=6 |
 ocpp_232_deviation       | MMT_SEC_OCPP_HB_DEV_CONSECUTIVE=2 | 232=1
 ocpp_232_changeconfig    | MMT_SEC_OCPP_HB_DEV_TOLERANCE=0.03 | 232=1
+ocpp_232_fast            | MMT_SEC_OCPP_HB_DEV_CONSECUTIVE=6 |
+ocpp_232_fast            | MMT_SEC_OCPP_HB_DEV_TOLERANCE=0.6 |
+ocpp_232_fast            | MMT_SEC_OCPP_HEARTBEAT_LIMIT=1 MMT_SEC_OCPP_HEARTBEAT_WINDOW_S=40 | 230=3
+ocpp_232_interval_update | MMT_SEC_OCPP_HB_DEV_CONSECUTIVE=1 |
 
 # invalid values keep the defaults
 ocpp_230_heartbeat_flood | MMT_SEC_OCPP_HEARTBEAT_LIMIT=abc MMT_SEC_OCPP_HEARTBEAT_WINDOW_S=-5 | 230=3

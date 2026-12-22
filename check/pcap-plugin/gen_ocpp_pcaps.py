@@ -207,9 +207,10 @@ def benign(path):
 def hb_interval_jitter(path):
     """Rule 232 at the defaults (tolerance 0.2, 3 consecutive deviations): a CP
     told interval 60 heartbeating with +/-5 s jitter (deltas 65, 65, 65, 55
-    repeated): every delta is within 60 * 1.2 = 72 s, no alert. With
-    MMT_SEC_OCPP_HB_DEV_TOLERANCE=0.05 (threshold 63 s) each group of three
-    65 s deltas alerts: 3 alerts."""
+    repeated): every delta is within 60 * 0.8 = 48 s and 60 * 1.2 = 72 s, no
+    alert. With MMT_SEC_OCPP_HB_DEV_TOLERANCE=0.05 (57 s to 63 s) each group of
+    three 65 s deltas alerts: 3 alerts (the single 55 s deltas between them are
+    too fast, but never three in a row)."""
     s = Session("10.0.0.41", 50030, T0 + 1.0, 8)
     s.call("cp", T0 + 1.5, "BootNotification",
            '{"chargePointVendor":"Example","chargePointModel":"AC22"}',
@@ -265,10 +266,11 @@ def hb_interval_changeconfig(path):
 
 
 def hb_interval_flood(path):
-    """Rule 230 as today, rule 232 silent: a CP told interval 60 then flooding
+    """Rule 230 alerts, rule 232 silent: a CP told interval 60 then flooding
     a Heartbeat every 250 ms (30 CALLs): rule 230 alerts once (the 11th
-    Heartbeat); the sub-second deltas are within rule 232's tolerance, so rule
-    232 stays silent - too-fast Heartbeats are rule 230's domain."""
+    Heartbeat); the 250 ms deltas are below rule 230's flood floor (window /
+    limit, 1 s), so rule 232 does not count them as too fast - floods are
+    rule 230's domain."""
     s = Session("10.0.0.44", 50033, T0 + 1.0, 11)
     s.call("cp", T0 + 1.5, "BootNotification",
            '{"chargePointVendor":"Example","chargePointModel":"AC22"}',
@@ -276,6 +278,68 @@ def hb_interval_flood(path):
     for i in range(30):
         s.heartbeat(T0 + 10.5 + 0.25 * i)
     s.close(T0 + 20)
+    write(path, [s])
+
+
+def hb_interval_fast(path):
+    """Rule 232 at the defaults: a CP told interval 60 heartbeating every 30 s
+    (twice too fast, far below rule 230's flood rate): the 3rd consecutive
+    too-fast delta alerts once (the 4th Heartbeat); the reported flag then
+    keeps the rule silent. With MMT_SEC_OCPP_HB_DEV_CONSECUTIVE=6 no alert
+    (only 5 deltas occur); with MMT_SEC_OCPP_HB_DEV_TOLERANCE=0.6 (threshold
+    24 s) no alert. With MMT_SEC_OCPP_HEARTBEAT_LIMIT=1 and _WINDOW_S=40 the
+    same rate is a flood: rule 230 alerts in each of its 3 windows and rule
+    232, whose flood floor is then 40 s, stays silent."""
+    s = Session("10.0.0.45", 50034, T0 + 1.0, 12)
+    s.call("cp", T0 + 1.5, "BootNotification",
+           '{"chargePointVendor":"Example","chargePointModel":"AC22"}',
+           '{"status":"Accepted","currentTime":"2023-11-14T22:13:21Z","interval":60}')
+    t = T0 + 10.5
+    for _ in range(6):
+        s.heartbeat(t)
+        t += 30
+    s.close(t)
+    write(path, [s])
+
+
+def hb_interval_update(path):
+    """Rule 232 silent, even with MMT_SEC_OCPP_HB_DEV_CONSECUTIVE=1: a CP
+    compliant with each interval the CS instructs - 60, then 30, then 120 (two
+    accepted ChangeConfiguration). The first Heartbeat after each change comes
+    early or late for the new interval (10 s, then 100 s after the previous
+    one): it is not measured."""
+    s = Session("10.0.0.46", 50035, T0 + 1.0, 13)
+    s.call("cp", T0 + 1.5, "BootNotification",
+           '{"chargePointVendor":"Example","chargePointModel":"AC22"}',
+           '{"status":"Accepted","currentTime":"2023-11-14T22:13:21Z","interval":60}')
+    s.heartbeat(T0 + 70.5)
+    s.heartbeat(T0 + 130.5)
+    s.call("cs", T0 + 131.5, "ChangeConfiguration",
+           '{"key":"HeartbeatInterval","value":"30"}', '{"status":"Accepted"}')
+    for t in (140.5, 170.5, 200.5, 230.5):
+        s.heartbeat(T0 + t)
+    s.call("cs", T0 + 231.5, "ChangeConfiguration",
+           '{"key":"HeartbeatInterval","value":"120"}', '{"status":"Accepted"}')
+    for t in (330.5, 450.5, 570.5):
+        s.heartbeat(T0 + t)
+    s.close(T0 + 580)
+    write(path, [s])
+
+
+def hb_interval_burst_flood(path):
+    """Rule 230 alerts, rule 232 silent: a CP told interval 60 sending 4 bursts
+    of 15 Heartbeats every 250 ms, one burst every 30 s. Rule 230 alerts once
+    per burst (4 alerts). The pauses between bursts are under 48 s, but rule
+    232 mirrors rule 230's window count and drops its too-fast count while the
+    window is over the limit."""
+    s = Session("10.0.0.47", 50036, T0 + 1.0, 14)
+    s.call("cp", T0 + 1.5, "BootNotification",
+           '{"chargePointVendor":"Example","chargePointModel":"AC22"}',
+           '{"status":"Accepted","currentTime":"2023-11-14T22:13:21Z","interval":60}')
+    for burst in range(4):
+        for i in range(15):
+            s.heartbeat(T0 + 10.5 + 30 * burst + 0.25 * i)
+    s.close(T0 + 120)
     write(path, [s])
 
 
@@ -290,6 +354,9 @@ def main():
     hb_interval_deviation(os.path.join(out, "ocpp_232_deviation.pcap"))
     hb_interval_changeconfig(os.path.join(out, "ocpp_232_changeconfig.pcap"))
     hb_interval_flood(os.path.join(out, "ocpp_232_flood.pcap"))
+    hb_interval_fast(os.path.join(out, "ocpp_232_fast.pcap"))
+    hb_interval_update(os.path.join(out, "ocpp_232_interval_update.pcap"))
+    hb_interval_burst_flood(os.path.join(out, "ocpp_232_burst_flood.pcap"))
 
 
 if __name__ == "__main__":
