@@ -5,8 +5,10 @@
  * The embedded C of rules/properties_all/232.ocpp_heartbeat_interval_deviation.xml
  * is extracted to RULE_C and included here, and its on_load() /
  * em_ocpp_hb_interval() are exercised directly:
- *  1. on_load defaults and overrides: MMT_SEC_OCPP_HB_DEV_TOLERANCE (0.2) and
- *     MMT_SEC_OCPP_HB_DEV_CONSECUTIVE (3); invalid values keep the defaults;
+ *  1. on_load defaults and overrides: MMT_SEC_OCPP_HB_DEV_TOLERANCE (0.2),
+ *     MMT_SEC_OCPP_HB_DEV_CONSECUTIVE (3) and rule 230's
+ *     MMT_SEC_OCPP_HEARTBEAT_LIMIT (10) / _WINDOW_S (10); invalid values keep
+ *     the defaults;
  *  2. a BootNotification CALLRESULT (CS -> CP) instructs the interval of the
  *     connection, the same session the CP -> CS Heartbeat CALLs land in;
  *  3. Heartbeats at the instructed interval with jitter never alert;
@@ -15,9 +17,15 @@
  *  5. an accepted ChangeConfiguration updates the interval, a rejected one and
  *     an answer with another unique_id leave it unchanged;
  *  6. Heartbeats with no instructed interval stay silent (fail open);
- *  7. too-fast Heartbeats (a flood) stay silent - rule 230's domain;
+ *  7. flood-rate Heartbeats stay silent - rule 230's domain;
  *  8. malformed payloads stay silent without crashing;
- *  9. two connections keep independent state.
+ *  9. two connections keep independent state;
+ * 10. persistently too-fast Heartbeats alert once per episode, with the
+ *     tolerance boundaries of both directions;
+ * 11. rule 230's flood floor (window / limit) and mirrored per-window count:
+ *     floods stay silent, pairs of Heartbeats do not hide a fast rate;
+ * 12. each direction has its own episode, ended by the other one;
+ * 13. a learned interval that differs starts over; the same value does not.
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -106,12 +114,57 @@ static struct ocpp_hbi_slot *find_slot( uint16_t port ){
 	return NULL;
 }
 
+#define SEC 1000000LL
+
+/* a CP1 -> CS Heartbeat CALL at `us` microseconds */
+static int beat_us( long long us ){
+	struct timeval tv;
+	tv.tv_sec  = us / SEC;
+	tv.tv_usec = us % SEC;
+	return em_ocpp_hb_interval( (const char *) cp1_ip, (const char *) cs_ip, CP1_PORT, CS_PORT,
+	                            &tv, 2, "Heartbeat", "hb", NULL );
+}
+
+static long long clock_us; /* time of the last Heartbeat of start() / beats() */
+
+/* n Heartbeats, each period_us after the previous one; returns the alerts */
+static int beats( int n, long long period_us ){
+	int alerts = 0;
+	while( n-- > 0 ){
+		clock_us += period_us;
+		alerts += beat_us( clock_us );
+	}
+	return alerts;
+}
+
+/* loads the settings, instructs `interval` on connection 1 and sends the first
+   Heartbeat, against which the next one is measured */
+static void start( uint32_t interval ){
+	on_load();
+	boot( cp1_ip, CP1_PORT, 1000, interval, "b" );
+	clock_us = 2000 * SEC;
+	beat_us( clock_us );
+}
+
+/* an accepted ChangeConfiguration of HeartbeatInterval on connection 1 */
+static int change( const char *value ){
+	char json[64];
+	snprintf( json, sizeof( json ), "{\"key\":\"HeartbeatInterval\",\"value\":\"%s\"}", value );
+	return send_json( cp1_ip, CP1_PORT, 1, 2000, 2, "ChangeConfiguration", "cc", json )
+	     + send_json( cp1_ip, CP1_PORT, 0, 2000, 3, "ChangeConfiguration", "cc",
+	                  "{\"status\":\"Accepted\"}" );
+}
+
 static void reset_state(){
 	memset( ocpp_hbi_table, 0, sizeof( ocpp_hbi_table ) );
 	ocpp_hbi_tolerance   = 0.2;
 	ocpp_hbi_consecutive = 3;
+	ocpp_hbi_limit       = 10;
+	ocpp_hbi_window_s    = 10;
 	unsetenv( "MMT_SEC_OCPP_HB_DEV_TOLERANCE" );
 	unsetenv( "MMT_SEC_OCPP_HB_DEV_CONSECUTIVE" );
+	unsetenv( "MMT_SEC_OCPP_HEARTBEAT_LIMIT" );
+	unsetenv( "MMT_SEC_OCPP_HEARTBEAT_WINDOW_S" );
 }
 
 int main(){
@@ -146,6 +199,24 @@ int main(){
 	setenv( "MMT_SEC_OCPP_HB_DEV_CONSECUTIVE", "5", 1 );
 	on_load();
 	check( "valid overrides apply", ocpp_hbi_tolerance == 0.5 && ocpp_hbi_consecutive == 5 );
+
+	/* 1b. rule 230's settings, read as rule 230 reads them */
+	reset_state();
+	on_load();
+	check( "flood settings default to 10 Heartbeats in 10 s",
+	       ocpp_hbi_limit == 10 && ocpp_hbi_window_s == 10 );
+	setenv( "MMT_SEC_OCPP_HEARTBEAT_LIMIT", "abc", 1 );
+	setenv( "MMT_SEC_OCPP_HEARTBEAT_WINDOW_S", "-5", 1 );
+	on_load();
+	setenv( "MMT_SEC_OCPP_HEARTBEAT_LIMIT", "0", 1 );
+	setenv( "MMT_SEC_OCPP_HEARTBEAT_WINDOW_S", "0", 1 );
+	on_load();
+	check( "invalid flood settings keep the defaults",
+	       ocpp_hbi_limit == 10 && ocpp_hbi_window_s == 10 );
+	setenv( "MMT_SEC_OCPP_HEARTBEAT_LIMIT", "5", 1 );
+	setenv( "MMT_SEC_OCPP_HEARTBEAT_WINDOW_S", "20", 1 );
+	on_load();
+	check( "valid flood settings apply", ocpp_hbi_limit == 5 && ocpp_hbi_window_s == 20 );
 
 	/* 2. a BootNotification CALLRESULT (CS -> CP) instructs the interval of the
 	   connection, in the same session the CP -> CS Heartbeats land in */
@@ -262,20 +333,10 @@ int main(){
 	check( "no BootNotification seen: silent, interval unknown",
 	       alerts == 0 && s != NULL && s->instructed == 0 );
 
-	/* 7. too-fast Heartbeats (a flood) stay silent - rule 230's domain */
+	/* 7. flood-rate Heartbeats (250 ms apart) stay silent - rule 230's domain */
 	reset_state();
-	on_load();
-	alerts = boot( cp1_ip, CP1_PORT, 7000, 60, "7-1" );
-	{
-		uint32_t i;
-		for( i = 0; i < 30; i++ ){
-			char uid[16];
-			snprintf( uid, sizeof( uid ), "7-%u", 2 + i );
-			/* 250 ms apart: same or next whole second, always within tolerance */
-			alerts += send_json( cp1_ip, CP1_PORT, 0, 7100 + i / 4, 2, "Heartbeat", uid, "{}" );
-		}
-	}
-	check( "too-fast Heartbeats (flood shape) stay silent", alerts == 0 );
+	start( 60 );
+	check( "flood-rate Heartbeats stay silent", beats( 30, SEC / 4 ) == 0 );
 
 	/* 8. malformed payloads stay silent without crashing */
 	reset_state();
@@ -316,6 +377,198 @@ int main(){
 	       alerts == 0 && find_slot( CP2_PORT ) != NULL
 	       && find_slot( CP2_PORT )->instructed == 0
 	       && find_slot( CP1_PORT )->instructed == 60 );
+
+	/* 10. jitter and tolerance boundaries, then a constant 2x too-fast rate */
+	reset_state();
+	start( 60 );
+	alerts = 0;
+	for( t = 0; t < 10; t++ )
+		alerts += beats( 1, 50 * SEC ) + beats( 1, 70 * SEC );
+	check( "jitter on both sides (50 s / 70 s against 60) stays silent", alerts == 0 );
+	reset_state();
+	start( 60 );
+	check( "exactly interval * 0.8 (48 s) is compliant", beats( 5, 48 * SEC ) == 0 );
+	check( "1 us under 48 s is too fast: 3rd consecutive alerts", beats( 3, 48 * SEC - 1 ) == 1 );
+	reset_state();
+	start( 60 );
+	check( "too-slow boundary unchanged: 72 s compliant", beats( 5, 72 * SEC ) == 0 );
+	check( "too-slow boundary unchanged: 73 s deviates", beats( 3, 73 * SEC ) == 1 );
+	/* 10 * (1 - 0.7) is 3.0000000000000004 in binary floating point */
+	reset_state();
+	setenv( "MMT_SEC_OCPP_HB_DEV_TOLERANCE", "0.7", 1 );
+	setenv( "MMT_SEC_OCPP_HB_DEV_CONSECUTIVE", "1", 1 );
+	start( 10 );
+	check( "a delta exactly at the threshold is compliant despite rounding",
+	       beats( 1, 3 * SEC ) == 0 && beats( 1, 3 * SEC - 1 ) == 1 );
+	reset_state();
+	start( 60 );
+	check( "2x too fast: two consecutive stay silent", beats( 2, 30 * SEC ) == 0 );
+	check( "2x too fast: 3rd consecutive alerts", beats( 1, 30 * SEC ) == 1 );
+	check( "2x too fast: exactly one alert for the episode", beats( 20, 30 * SEC ) == 0 );
+	check( "a compliant Heartbeat re-arms the too-fast direction",
+	       beats( 1, 60 * SEC ) == 0 && beats( 3, 30 * SEC ) == 1 );
+
+	/* 11. flood floor: window / limit, rule 230's settings */
+	reset_state();
+	setenv( "MMT_SEC_OCPP_HB_DEV_CONSECUTIVE", "1", 1 );
+	start( 60 );
+	check( "below the 1 s floor is silent", beats( 1, SEC - 1 ) == 0 );
+	check( "at the 1 s floor is too fast", beats( 1, SEC ) == 1 );
+	reset_state();
+	setenv( "MMT_SEC_OCPP_HB_DEV_CONSECUTIVE", "1", 1 );
+	setenv( "MMT_SEC_OCPP_HEARTBEAT_LIMIT", "5", 1 );
+	setenv( "MMT_SEC_OCPP_HEARTBEAT_WINDOW_S", "20", 1 );
+	start( 60 );
+	check( "LIMIT=5 WINDOW=20: below the 4 s floor is silent", beats( 1, 4 * SEC - 1 ) == 0 );
+	check( "LIMIT=5 WINDOW=20: at the 4 s floor is too fast", beats( 1, 4 * SEC ) == 1 );
+	reset_state();
+	setenv( "MMT_SEC_OCPP_HB_DEV_CONSECUTIVE", "1", 1 );
+	setenv( "MMT_SEC_OCPP_HEARTBEAT_LIMIT", "3", 1 );
+	start( 60 );
+	check( "a floor of 10/3 s is rounded up, not down",
+	       beats( 1, 3333333 ) == 0 && beats( 1, 3333334 ) == 1 );
+	/* mirrored window: the 10th Heartbeat is not a flood, the 11th is */
+	reset_state();
+	setenv( "MMT_SEC_OCPP_HB_DEV_CONSECUTIVE", "1", 1 );
+	start( 60 );
+	check( "10th Heartbeat of the window, 5 s after the 9th: too fast",
+	       beats( 8, SEC / 10 ) == 0 && beats( 1, 5 * SEC ) == 1 );
+	reset_state();
+	setenv( "MMT_SEC_OCPP_HB_DEV_CONSECUTIVE", "1", 1 );
+	start( 60 );
+	check( "11th Heartbeat of the window is a flood: not too fast",
+	       beats( 9, SEC / 10 ) == 0 && beats( 1, 5 * SEC ) == 0 );
+	check( "the next window counts again", beats( 1, 30 * SEC ) == 1 );
+	reset_state();
+	setenv( "MMT_SEC_OCPP_HB_DEV_CONSECUTIVE", "1", 1 );
+	start( 60 );
+	check( "steady flood stays silent even with 1 consecutive", beats( 60, SEC / 4 ) == 0 );
+	reset_state();
+	start( 60 );
+	alerts = 0;
+	for( t = 0; t < 6; t++ )
+		alerts += beats( 1, 30 * SEC ) + beats( 19, SEC / 4 );
+	check( "bursty flood (20 Heartbeats every 30 s) stays silent", alerts == 0 );
+	/* a flood does not end a too-fast episode already reported */
+	reset_state();
+	start( 60 );
+	alerts  = beats( 3, 30 * SEC );
+	alerts += beats( 20, SEC / 4 );
+	alerts += beats( 5, 30 * SEC );
+	check( "a flood keeps the too-fast episode reported", alerts == 1 );
+	/* pairs: the delta inside a pair neither counts nor resets */
+	reset_state();
+	start( 60 );
+	alerts = 0;
+	for( t = 0; t < 6; t++ )
+		alerts += beats( 1, SEC / 10 ) + beats( 1, 30 * SEC - SEC / 10 );
+	check( "pairs of Heartbeats every 30 s alert once", alerts == 1 );
+	reset_state();
+	start( 60 );
+	alerts  = beats( 2, 120 * SEC );
+	alerts += beats( 1, SEC / 10 );
+	alerts += beats( 2, 120 * SEC );
+	check( "a delta below the floor still ends a too-slow streak", alerts == 0 );
+	alerts  = beats( 1, 120 * SEC );
+	alerts += beats( 1, SEC / 10 );
+	alerts += beats( 3, 120 * SEC );
+	check( "a delta below the floor still ends a too-slow episode", alerts == 2 );
+
+	/* 12. a deviation in one direction ends the other's streak and episode */
+	reset_state();
+	start( 60 );
+	alerts  = beats( 2, 120 * SEC );
+	alerts += beats( 1, 30 * SEC );
+	alerts += beats( 2, 120 * SEC );
+	check( "a too-fast delta restarts the too-slow count", alerts == 0 );
+	reset_state();
+	start( 60 );
+	alerts  = beats( 2, 30 * SEC );
+	alerts += beats( 1, 120 * SEC );
+	alerts += beats( 2, 30 * SEC );
+	check( "a too-slow delta restarts the too-fast count", alerts == 0 );
+	reset_state();
+	start( 60 );
+	alerts  = beats( 3, 120 * SEC );
+	alerts += beats( 3, 30 * SEC );
+	alerts += beats( 3, 120 * SEC );
+	alerts += beats( 3, 30 * SEC );
+	check( "each change of direction is a new episode", alerts == 4 );
+	reset_state();
+	start( 60 );
+	alerts  = beats( 2, 30 * SEC );
+	alerts += beats( 1, 60 * SEC );
+	alerts += beats( 2, 30 * SEC );
+	check( "a compliant delta restarts the too-fast count", alerts == 0 );
+
+	/* 13. a new interval starts over: accepted change then compliant is silent */
+	{
+		static const char *counts[] = { "3", "1" };
+		uint32_t i;
+		for( i = 0; i < 2; i++ ){
+			reset_state();
+			setenv( "MMT_SEC_OCPP_HB_DEV_CONSECUTIVE", counts[i], 1 );
+			start( 60 );
+			alerts  = beats( 2, 60 * SEC ) + change( "30" );
+			/* 5 s after the previous Heartbeat: not measured */
+			alerts += beats( 1, 5 * SEC ) + beats( 6, 30 * SEC );
+			check( i ? "shorter interval then compliant: silent (1 consecutive)"
+			         : "shorter interval then compliant: silent", alerts == 0 );
+			check( i ? "the shorter interval is enforced (1 consecutive)"
+			         : "the shorter interval is enforced", beats( 3, 10 * SEC ) == 1 );
+
+			reset_state();
+			setenv( "MMT_SEC_OCPP_HB_DEV_CONSECUTIVE", counts[i], 1 );
+			start( 30 );
+			alerts  = beats( 2, 30 * SEC ) + change( "60" );
+			/* 100 s after the previous Heartbeat: not measured */
+			alerts += beats( 1, 100 * SEC ) + beats( 6, 60 * SEC );
+			check( i ? "longer interval then compliant: silent (1 consecutive)"
+			         : "longer interval then compliant: silent", alerts == 0 );
+		}
+	}
+	reset_state();
+	setenv( "MMT_SEC_OCPP_HB_DEV_CONSECUTIVE", "1", 1 );
+	start( 60 );
+	alerts  = boot( cp1_ip, CP1_PORT, 2000, 30, "b2" );
+	alerts += beats( 1, 5 * SEC ) + beats( 3, 30 * SEC );
+	check( "another BootNotification interval starts over too", alerts == 0 );
+	reset_state();
+	setenv( "MMT_SEC_OCPP_HB_DEV_CONSECUTIVE", "1", 1 );
+	on_load();
+	alerts  = beat_us( 2000 * SEC );
+	alerts += boot( cp1_ip, CP1_PORT, 2001, 60, "b" );
+	alerts += beat_us( 2010 * SEC );
+	check( "the first learned interval ignores the earlier Heartbeat", alerts == 0 );
+	reset_state();
+	start( 60 );
+	alerts  = beats( 2, 30 * SEC ) + change( "40" );
+	alerts += beats( 1, 20 * SEC ) + beats( 2, 20 * SEC );
+	check( "a new interval restarts the count", alerts == 0 );
+	check( "the count then alerts on the 3rd deviation", beats( 1, 20 * SEC ) == 1 );
+	alerts  = change( "100" );
+	alerts += beats( 1, 30 * SEC ) + beats( 3, 30 * SEC );
+	check( "a new interval ends a reported episode", alerts == 1 );
+	reset_state();
+	start( 60 );
+	alerts  = beats( 2, 30 * SEC ) + change( "60" );
+	alerts += beats( 1, 30 * SEC );
+	check( "same value accepted again keeps the count and the last Heartbeat", alerts == 1 );
+	alerts  = change( "60" );
+	alerts += beats( 3, 30 * SEC );
+	check( "same value accepted again keeps the episode reported", alerts == 0 );
+	reset_state();
+	start( 60 );
+	alerts  = beats( 2, 30 * SEC ) + boot( cp1_ip, CP1_PORT, 2000, 60, "b2" );
+	alerts += beats( 1, 30 * SEC );
+	alerts += boot( cp1_ip, CP1_PORT, 2000, 60, "b3" ) + beats( 3, 30 * SEC );
+	check( "same value from BootNotification changes nothing either", alerts == 1 );
+	reset_state();
+	setenv( "MMT_SEC_OCPP_HB_DEV_CONSECUTIVE", "1", 1 );
+	start( 60 );
+	alerts  = beats( 9, SEC / 10 ) + change( "45" );
+	alerts += beats( 1, SEC / 10 ) + beats( 1, 5 * SEC );
+	check( "a new interval keeps the flood window count", alerts == 0 );
 
 	if( fails ){
 		printf( "  => %d check(s) FAILED\n", fails );
