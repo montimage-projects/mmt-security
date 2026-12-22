@@ -327,11 +327,17 @@ def hb_interval_update(path):
 
 
 def hb_interval_burst_flood(path):
-    """Rule 230 alerts, rule 232 silent: a CP told interval 60 sending 4 bursts
-    of 15 Heartbeats every 250 ms, one burst every 30 s. Rule 230 alerts once
-    per burst (4 alerts). The pauses between bursts are under 48 s, but rule
-    232 mirrors rule 230's window count and drops its too-fast count while the
-    window is over the limit."""
+    """Rule 230 alerts, rule 232 silent: two CPs told interval 60.
+    CP A sends 4 bursts of 15 Heartbeats every 250 ms, one burst every 30 s:
+    rule 230 alerts once per burst (4 alerts). The pauses between bursts are
+    under 48 s, but rule 232 mirrors rule 230's window count and drops its
+    too-fast count while that window or the one before it is over the limit.
+    CP B sends one Heartbeat, then 1.6 s later 16 bursts of 3 Heartbeats
+    100 ms apart, one burst every 2.5 s (40 s): 12 Heartbeats per 10 s, only
+    just over rule 230's limit, which alerts once per window. The pauses
+    reach rule 232's consecutive count before any window passes the limit, so
+    rule 232 also waits until its streak has lasted a window and counts the
+    limit again from the streak's start."""
     s = Session("10.0.0.47", 50036, T0 + 1.0, 14)
     s.call("cp", T0 + 1.5, "BootNotification",
            '{"chargePointVendor":"Example","chargePointModel":"AC22"}',
@@ -340,7 +346,16 @@ def hb_interval_burst_flood(path):
         for i in range(15):
             s.heartbeat(T0 + 10.5 + 30 * burst + 0.25 * i)
     s.close(T0 + 120)
-    write(path, [s])
+    b = Session("10.0.0.48", 50037, T0 + 1.1, 15)
+    b.call("cp", T0 + 1.6, "BootNotification",
+           '{"chargePointVendor":"Example","chargePointModel":"AC22"}',
+           '{"status":"Accepted","currentTime":"2023-11-14T22:13:21Z","interval":60}')
+    b.heartbeat(T0 + 8.9)
+    for burst in range(16):
+        for i in range(3):
+            b.heartbeat(T0 + 10.5 + 2.5 * burst + 0.1 * i)
+    b.close(T0 + 60)
+    write(path, [s, b])
 
 
 def main():

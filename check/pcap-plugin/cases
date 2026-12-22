@@ -15,7 +15,7 @@ ocpp_232_changeconfig    | - |
 ocpp_232_flood           | - | 230=1
 ocpp_232_fast            | - | 232=1
 ocpp_232_interval_update | - |
-ocpp_232_burst_flood     | - | 230=4
+ocpp_232_burst_flood     | - | 230=7
 
 # each setting changes the alerts (on_load must be found by dlsym: no `static`)
 ocpp_230_heartbeat_flood | MMT_SEC_OCPP_HEARTBEAT_LIMIT=40 |

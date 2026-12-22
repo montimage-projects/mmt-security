@@ -17,9 +17,11 @@
      settings, 10 / 10 = 1 s by default), with delta the time between two Heartbeats:
        delta > I * (1 + T)        rule 232, too slow (delta in whole seconds)
        F <= delta < I * (1 - T)   rule 232, too fast (delta with microseconds)
-       delta < F, or more than LIMIT Heartbeats in rule 230's window
+       delta < F, or more than LIMIT Heartbeats in a window
                                   rule 230 (flood); rule 232 does not count them as too fast
-     When F >= I * (1 - T) the too-fast range is empty.
+     When F >= I * (1 - T) the too-fast range is empty. Rule 232 calls it a flood when more than
+     LIMIT Heartbeats fell in rule 230's current window or in the one before it, or within WINDOW_S
+     of the Heartbeat that closed the first too-fast delta of the streak.
 
      Logic: one stateful session per TCP connection, keyed by its two endpoints in a fixed order
      (the BootNotification answer and the ChangeConfiguration request travel CS->CP while the
@@ -30,13 +32,17 @@
      bounded scanners that fail open on anything malformed. When MMT_SEC_OCPP_HB_DEV_CONSECUTIVE
      consecutive deviations accumulate in one direction, one alert is emitted and a reported flag
      keeps that direction silent until a compliant Heartbeat, a deviation in the other direction or
-     a new interval ends the episode. Each direction has its own count and flag. A delta below F
-     ends a too-slow episode and neither counts toward nor resets a too-fast one, so sending
-     Heartbeats in pairs does not hide a fast rate. The slot also mirrors rule 230's per-window
-     Heartbeat count: while it exceeds LIMIT the too-fast count stays at zero (bursty floods, whose
-     pauses would otherwise count), and the reported flag is left as it is. A learned interval that
-     differs from the current one forgets the previous Heartbeat and both episodes; learning the
-     same value again changes nothing.
+     a new interval ends the episode. Each direction has its own count and flag. A too-fast alert
+     also waits until its streak has lasted WINDOW_S, counted from the Heartbeat that closed the
+     first too-fast delta, so that rule 230 has had a window to see a flood: with
+     MMT_SEC_OCPP_HB_DEV_CONSECUTIVE = 1 it takes a second too-fast delta a window later. A delta
+     below F ends a too-slow episode and neither counts toward nor resets a too-fast one, so
+     sending Heartbeats in pairs does not hide a fast rate. The slot also mirrors rule 230's
+     per-window Heartbeat count: during a flood as defined above the too-fast count stays at zero
+     (bursty floods, whose pauses would otherwise count), and the reported flag is left as it is.
+     So the window after a flooded one, however much later it starts, counts nothing too fast. A
+     learned interval that differs from the current one forgets the previous Heartbeat and both
+     episodes; learning the same value again changes nothing.
 
      Look-alikes / fail-open: a capture that starts midstream (no BootNotification answer seen)
      leaves the session silent; a charge point that reconnects (new source port) starts a fresh
@@ -46,17 +52,20 @@
      sent on demand (TriggerMessage) count like periodic ones.
 
      Evasions and limits: a deviation just within the tolerance, fewer consecutive deviations than
-     the count (for example a compliant Heartbeat every third one), or a deviation spread over many
+     the count (for example a compliant Heartbeat every third one), a too-fast run shorter than
+     WINDOW_S, or a deviation spread over many
      connections, evades the rule; a MiTM rewriting the instructed interval itself is not detected
      (the rule trusts the interval it observes). Flood-rate Heartbeats are left to rule 230: when
      rule 230 is excluded, that range is detected by no rule. A constant rate just below F may
      exceed rule 230's limit only in some windows (its window is in whole seconds). A too-fast
      episode reported before a flood starts is a separate event, so both rules then alert on the
-     connection, one for each. The same happens once at the start of a flood whose pauses of F or
-     more reach the consecutive count before its window passes LIMIT: small bursts a few seconds
-     apart, only just over rule 230's limit, or MMT_SEC_OCPP_HB_DEV_CONSECUTIVE = 1. With
-     mmt-probe's security.ignore-remain-flow = true, an alert of this rule skips rule 230 on the
-     rest of the flow, and an earlier alert of another rule skips this one.
+     connection, one for each. Both may also alert on a flood that goes over rule 230's limit only
+     in some windows (for example 3 Heartbeats every 3 s: 10 or 12 per window of 10 s), or when
+     too-fast Heartbeats shortly before a flood have already started the streak (seen with two of
+     them; none with a single one for periodic bursts that put more than LIMIT Heartbeats in any
+     WINDOW_S - 1 seconds). With mmt-probe's security.ignore-remain-flow = true, an alert of this
+     rule skips rule 230 on the rest of the flow, and an earlier alert of another rule skips this
+     one.
 
      Settings (read by on_load; invalid values keep the defaults):
      MMT_SEC_OCPP_HB_DEV_TOLERANCE (double, default 0.2, valid > 0 and < 1), both directions - 20%
@@ -96,6 +105,9 @@ struct ocpp_hbi_slot {
 	uint32_t last_hb_usec;   /* and its microseconds */
 	uint32_t window_count;   /* Heartbeat CALLs in the current window of rule 230 */
 	time_t   window_start;
+	uint8_t  prev_flood;     /* the window before it held more than rule 230's limit */
+	time_t   fast_since;     /* Heartbeat that closed the first delta of fast_streak */
+	uint32_t fast_count;     /* Heartbeat CALLs in the window that starts there */
 	time_t   last_seen;
 };
 
@@ -225,11 +237,12 @@ static void em_ocpp_hbi_learn( struct ocpp_hbi_slot *s, uint32_t interval ){
 }
 
 /* counts one deviation of a direction; returns 1 when it completes an episode
-   that has not been reported yet */
-static int em_ocpp_hbi_deviate( uint8_t *streak, uint8_t *reported ){
+   that has not been reported yet. A streak that has not lasted long enough
+   keeps counting and may complete on a later deviation. */
+static int em_ocpp_hbi_deviate( uint8_t *streak, uint8_t *reported, int lasted ){
 	if( *streak < 255 )
 		(*streak) ++;
-	if( *streak < ocpp_hbi_consecutive || *reported )
+	if( *streak < ocpp_hbi_consecutive || !lasted || *reported )
 		return 0;
 	*reported = 1;
 	*streak = 0;
@@ -242,15 +255,24 @@ static int em_ocpp_hbi_heartbeat( struct ocpp_hbi_slot *s, const struct timeval 
 	time_t now = tv->tv_sec, prev = s->last_hb;
 	int64_t delta_us, floor_us;
 	double delta;
+	int flood;
 
 	/* rule 230's per-window count, over every Heartbeat of the connection:
-	   while it is over the limit this is a flood, and nothing is too fast */
+	   while the current or the previous window is over the limit this is a
+	   flood, and nothing is too fast */
 	if( s->window_count == 0 || now - s->window_start >= ocpp_hbi_window_s ){
+		s->prev_flood = s->window_count > ocpp_hbi_limit;
 		s->window_start = now;
 		s->window_count = 0;
 	}
 	s->window_count ++;
-	if( s->window_count > ocpp_hbi_limit )
+	flood = s->prev_flood || s->window_count > ocpp_hbi_limit;
+	/* also a flood: over the limit within a window counted from the start of
+	   the too-fast streak, wherever the mirrored window happens to start */
+	if( s->fast_streak > 0 && now - s->fast_since < ocpp_hbi_window_s
+	 && ++ s->fast_count > ocpp_hbi_limit )
+		flood = 1;
+	if( flood )
 		s->fast_streak = 0;
 
 	delta    = (double)( now - prev );
@@ -264,7 +286,7 @@ static int em_ocpp_hbi_heartbeat( struct ocpp_hbi_slot *s, const struct timeval 
 	if( delta > (double) s->instructed * (1.0 + ocpp_hbi_tolerance) ){
 		s->fast_streak = 0;
 		s->fast_reported = 0;
-		return em_ocpp_hbi_deviate( &s->slow_streak, &s->slow_reported );
+		return em_ocpp_hbi_deviate( &s->slow_streak, &s->slow_reported, 1 );
 	}
 	/* rule 230's flood floor, window / limit, rounded up to a microsecond */
 	floor_us = ( (int64_t) ocpp_hbi_window_s * 1000000 + ocpp_hbi_limit - 1 ) / ocpp_hbi_limit;
@@ -280,9 +302,16 @@ static int em_ocpp_hbi_heartbeat( struct ocpp_hbi_slot *s, const struct timeval 
 	if( (double) delta_us + 0.5 < (double) s->instructed * 1e6 * (1.0 - ocpp_hbi_tolerance) ){
 		s->slow_streak = 0;
 		s->slow_reported = 0;
-		if( s->window_count > ocpp_hbi_limit )
+		if( flood )
 			return 0;
-		return em_ocpp_hbi_deviate( &s->fast_streak, &s->fast_reported );
+		/* the alert waits until the streak has lasted a window of rule 230,
+		   which has then had the time to see a flood */
+		if( s->fast_streak == 0 ){
+			s->fast_since = now;
+			s->fast_count = 1;
+		}
+		return em_ocpp_hbi_deviate( &s->fast_streak, &s->fast_reported,
+		                            now - s->fast_since >= ocpp_hbi_window_s );
 	}
 	/* compliant: both episodes are over */
 	s->slow_streak = s->fast_streak = 0;

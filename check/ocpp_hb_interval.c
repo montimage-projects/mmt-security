@@ -25,7 +25,9 @@
  * 11. rule 230's flood floor (window / limit) and mirrored per-window count:
  *     floods stay silent, pairs of Heartbeats do not hide a fast rate;
  * 12. each direction has its own episode, ended by the other one;
- * 13. a learned interval that differs starts over; the same value does not.
+ * 13. a learned interval that differs starts over; the same value does not;
+ * 14. a too-fast alert waits until its streak has lasted a window, and floods
+ *     with pauses (small bursts just over rule 230's limit) stay silent.
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -133,6 +135,54 @@ static int beats( int n, long long period_us ){
 	while( n-- > 0 ){
 		clock_us += period_us;
 		alerts += beat_us( clock_us );
+	}
+	return alerts;
+}
+
+/* a too-fast delta a window of 10 s later: it alerts, with CONSECUTIVE = 1,
+   only when an earlier delta of the same streak was counted */
+static int settle(){ return beats( 1, 10 * SEC ); }
+
+/* the too-fast streak of connection 1 */
+static int streak(){ return find_slot( CP1_PORT )->fast_streak; }
+
+static void reset_state();
+
+/* bursts of `size` Heartbeats 10 ms apart, one every period_us, for 2 minutes,
+   against an instructed 60 s; before the first burst: nothing (history 0),
+   Heartbeats at the instructed interval (1), the same then a 600 s pause (2),
+   or one Heartbeat `lead_us` before (3). Returns the too-fast alerts. */
+static int bursts( int size, long long period_us, const char *cons,
+                   int history, long long lead_us, long long phase_us ){
+	long long first = 3000 * SEC + phase_us, at;
+	int alerts = 0, i;
+
+	reset_state();
+	setenv( "MMT_SEC_OCPP_HB_DEV_CONSECUTIVE", cons, 1 );
+	on_load();
+	boot( cp1_ip, CP1_PORT, 1000, 60, "b" );
+	if( history == 1 || history == 2 )
+		for( i = 4; i >= 1; i-- )
+			beat_us( first - i * 60 * SEC - (history == 2 ? 600 * SEC : 0) );
+	if( history == 3 )
+		beat_us( first - lead_us );
+	for( at = 0; at < 120 * SEC; at += period_us )
+		for( i = 0; i < size; i++ )
+			/* a too-slow alert after the pause is not counted */
+			if( beat_us( first + at + i * 10000 ) && find_slot( CP1_PORT )->fast_reported )
+				alerts ++;
+	return alerts;
+}
+
+/* bursts() over every history and several phases */
+static int bursts_all( int size, long long period_us, const char *cons ){
+	long long lead, phase;
+	int alerts = 0, history;
+	for( phase = 0; phase < SEC; phase += SEC / 10 ){
+		for( history = 0; history < 3; history++ )
+			alerts += bursts( size, period_us, cons, history, 0, phase );
+		for( lead = SEC / 2; lead < 48 * SEC; lead += SEC / 2 )
+			alerts += bursts( size, period_us, cons, 3, lead, phase );
 	}
 	return alerts;
 }
@@ -399,7 +449,7 @@ int main(){
 	setenv( "MMT_SEC_OCPP_HB_DEV_CONSECUTIVE", "1", 1 );
 	start( 10 );
 	check( "a delta exactly at the threshold is compliant despite rounding",
-	       beats( 1, 3 * SEC ) == 0 && beats( 1, 3 * SEC - 1 ) == 1 );
+	       beats( 10, 3 * SEC ) == 0 && beats( 5, 3 * SEC - 1 ) == 1 );
 	reset_state();
 	start( 60 );
 	check( "2x too fast: two consecutive stay silent", beats( 2, 30 * SEC ) == 0 );
@@ -412,33 +462,43 @@ int main(){
 	reset_state();
 	setenv( "MMT_SEC_OCPP_HB_DEV_CONSECUTIVE", "1", 1 );
 	start( 60 );
-	check( "below the 1 s floor is silent", beats( 1, SEC - 1 ) == 0 );
-	check( "at the 1 s floor is too fast", beats( 1, SEC ) == 1 );
+	check( "below the 1 s floor is silent", beats( 1, SEC - 1 ) + settle() == 0 );
+	beats( 1, 60 * SEC );
+	check( "at the 1 s floor is too fast", beats( 1, SEC ) + settle() == 1 );
 	reset_state();
 	setenv( "MMT_SEC_OCPP_HB_DEV_CONSECUTIVE", "1", 1 );
 	setenv( "MMT_SEC_OCPP_HEARTBEAT_LIMIT", "5", 1 );
 	setenv( "MMT_SEC_OCPP_HEARTBEAT_WINDOW_S", "20", 1 );
 	start( 60 );
-	check( "LIMIT=5 WINDOW=20: below the 4 s floor is silent", beats( 1, 4 * SEC - 1 ) == 0 );
-	check( "LIMIT=5 WINDOW=20: at the 4 s floor is too fast", beats( 1, 4 * SEC ) == 1 );
+	check( "LIMIT=5 WINDOW=20: below the 4 s floor is silent",
+	       beats( 1, 4 * SEC - 1 ) + beats( 1, 20 * SEC ) == 0 );
+	beats( 1, 60 * SEC );
+	check( "LIMIT=5 WINDOW=20: at the 4 s floor is too fast",
+	       beats( 1, 4 * SEC ) + beats( 1, 20 * SEC ) == 1 );
 	reset_state();
 	setenv( "MMT_SEC_OCPP_HB_DEV_CONSECUTIVE", "1", 1 );
 	setenv( "MMT_SEC_OCPP_HEARTBEAT_LIMIT", "3", 1 );
 	start( 60 );
+	alerts  = beats( 1, 3333333 ) + settle();
+	beats( 1, 60 * SEC );
 	check( "a floor of 10/3 s is rounded up, not down",
-	       beats( 1, 3333333 ) == 0 && beats( 1, 3333334 ) == 1 );
+	       alerts == 0 && beats( 1, 3333334 ) + settle() == 1 );
 	/* mirrored window: the 10th Heartbeat is not a flood, the 11th is */
 	reset_state();
 	setenv( "MMT_SEC_OCPP_HB_DEV_CONSECUTIVE", "1", 1 );
 	start( 60 );
 	check( "10th Heartbeat of the window, 5 s after the 9th: too fast",
-	       beats( 8, SEC / 10 ) == 0 && beats( 1, 5 * SEC ) == 1 );
+	       beats( 8, SEC / 10 ) == 0 && beats( 1, 5 * SEC ) == 0 && streak() == 1
+	       && settle() == 1 );
 	reset_state();
 	setenv( "MMT_SEC_OCPP_HB_DEV_CONSECUTIVE", "1", 1 );
 	start( 60 );
 	check( "11th Heartbeat of the window is a flood: not too fast",
-	       beats( 9, SEC / 10 ) == 0 && beats( 1, 5 * SEC ) == 0 );
-	check( "the next window counts again", beats( 1, 30 * SEC ) == 1 );
+	       beats( 9, SEC / 10 ) == 0 && beats( 1, 5 * SEC ) == 0 && streak() == 0 );
+	check( "the window after a flooded one counts nothing",
+	       beats( 1, 30 * SEC ) == 0 && streak() == 0 );
+	check( "the one after it counts again",
+	       beats( 1, 30 * SEC ) == 0 && streak() == 1 && beats( 1, 30 * SEC ) == 1 );
 	reset_state();
 	setenv( "MMT_SEC_OCPP_HB_DEV_CONSECUTIVE", "1", 1 );
 	start( 60 );
@@ -511,7 +571,7 @@ int main(){
 			start( 60 );
 			alerts  = beats( 2, 60 * SEC ) + change( "30" );
 			/* 5 s after the previous Heartbeat: not measured */
-			alerts += beats( 1, 5 * SEC ) + beats( 6, 30 * SEC );
+			alerts += beats( 1, 5 * SEC ) + streak() + beats( 6, 30 * SEC );
 			check( i ? "shorter interval then compliant: silent (1 consecutive)"
 			         : "shorter interval then compliant: silent", alerts == 0 );
 			check( i ? "the shorter interval is enforced (1 consecutive)"
@@ -531,7 +591,7 @@ int main(){
 	setenv( "MMT_SEC_OCPP_HB_DEV_CONSECUTIVE", "1", 1 );
 	start( 60 );
 	alerts  = boot( cp1_ip, CP1_PORT, 2000, 30, "b2" );
-	alerts += beats( 1, 5 * SEC ) + beats( 3, 30 * SEC );
+	alerts += beats( 1, 5 * SEC ) + streak() + beats( 3, 30 * SEC );
 	check( "another BootNotification interval starts over too", alerts == 0 );
 	reset_state();
 	setenv( "MMT_SEC_OCPP_HB_DEV_CONSECUTIVE", "1", 1 );
@@ -539,7 +599,8 @@ int main(){
 	alerts  = beat_us( 2000 * SEC );
 	alerts += boot( cp1_ip, CP1_PORT, 2001, 60, "b" );
 	alerts += beat_us( 2010 * SEC );
-	check( "the first learned interval ignores the earlier Heartbeat", alerts == 0 );
+	check( "the first learned interval ignores the earlier Heartbeat",
+	       alerts == 0 && streak() == 0 );
 	reset_state();
 	start( 60 );
 	alerts  = beats( 2, 30 * SEC ) + change( "40" );
@@ -568,7 +629,74 @@ int main(){
 	start( 60 );
 	alerts  = beats( 9, SEC / 10 ) + change( "45" );
 	alerts += beats( 1, SEC / 10 ) + beats( 1, 5 * SEC );
-	check( "a new interval keeps the flood window count", alerts == 0 );
+	check( "a new interval keeps the flood window count", alerts == 0 && streak() == 0 );
+
+	/* 14. a too-fast alert waits until the streak has lasted a window, counted
+	   from the Heartbeat that closed its first too-fast delta */
+	reset_state();
+	setenv( "MMT_SEC_OCPP_HB_DEV_CONSECUTIVE", "1", 1 );
+	start( 60 );
+	check( "1 consecutive: the first too-fast delta does not alert yet",
+	       beats( 1, 30 * SEC ) == 0 && streak() == 1 );
+	check( "1 consecutive: a second one a window later does", beats( 1, 30 * SEC ) == 1 );
+	reset_state();
+	setenv( "MMT_SEC_OCPP_HB_DEV_CONSECUTIVE", "1", 1 );
+	start( 60 );
+	alerts  = beats( 1, 2 * SEC );
+	alerts += beats( 1, 9 * SEC );
+	check( "a streak of WINDOW - 1 s stays silent", alerts == 0 );
+	check( "the same streak alerts once it has lasted WINDOW", beats( 1, SEC ) == 1 );
+	reset_state();
+	setenv( "MMT_SEC_OCPP_HB_DEV_CONSECUTIVE", "1", 1 );
+	start( 60 );
+	beats( 1, 600 * SEC ); /* too slow: its own alert */
+	alerts  = beats( 1, 9 * SEC );
+	alerts += beats( 1, 2 * SEC );
+	check( "the pause before the first too-fast delta does not count", alerts == 0 );
+
+	/* the mirrored window ends at window_start + WINDOW exactly: here the
+	   second window, after a flooded one, starts at 2010 s */
+	reset_state();
+	start( 60 );
+	beats( 10, SEC / 10 );     /* 11 Heartbeats from 2000 s: flooded */
+	beat_us( 2010 * SEC );     /* opens the second window */
+	beat_us( 2019 * SEC );
+	check( "window_start + WINDOW - 1 s is still that window", streak() == 0 );
+	beat_us( 2020 * SEC );
+	check( "window_start + WINDOW s opens the next window", streak() == 1 );
+
+	/* the limit also applies within a window of the start of the streak,
+	   wherever the mirrored window started */
+	reset_state();
+	start( 60 );
+	beats( 1, 5 * SEC );       /* 2005 s: the streak starts */
+	beats( 1, 4 * SEC );
+	beats( 8, SEC / 10 );      /* 11 Heartbeats of the mirrored window: flooded */
+	beat_us( 2010 * SEC );     /* new mirrored window */
+	check( "a flooded window keeps the next one from counting", streak() == 0 );
+	reset_state();
+	ocpp_hbi_limit = 4;        /* floor 2.5 s */
+	on_load();
+	boot( cp1_ip, CP1_PORT, 1000, 60, "b" );
+	beat_us( 2000 * SEC );
+	beat_us( 2008 * SEC );     /* the streak starts here, window from 2000 s */
+	beat_us( 2011 * SEC );     /* window from 2011 s */
+	beat_us( 2014 * SEC );
+	beat_us( 2017 * SEC );
+	check( "4 Heartbeats within a window of the streak start are counted", streak() == 4 );
+	beat_us( 2017 * SEC + 1 );
+	check( "the 5th is a flood, though the mirrored window holds 4", streak() == 0 );
+
+	/* floods with pauses, just over rule 230's limit or far over it */
+	check( "3 Heartbeats every 2.5 s: no too-fast alert", bursts_all( 3, 2500000, "3" ) == 0 );
+	check( "4 Heartbeats every 4 s: no too-fast alert", bursts_all( 4, 4 * SEC, "3" ) == 0 );
+	check( "5 Heartbeats every 4 s: no too-fast alert", bursts_all( 5, 4 * SEC, "3" ) == 0 );
+	check( "15 Heartbeats every 30 s, 1 consecutive: no too-fast alert",
+	       bursts_all( 15, 30 * SEC, "1" ) == 0 );
+	check( "6 Heartbeats every 4.9 s: no too-fast alert", bursts_all( 6, 4900000, "1" ) == 0 );
+	check( "2 Heartbeats every 1.2 s: no too-fast alert", bursts_all( 2, 1200000, "1" ) == 0 );
+	check( "11 Heartbeats every 11 s: no too-fast alert", bursts_all( 11, 11 * SEC, "2" ) == 0 );
+	check( "2 Heartbeats every 30 s stay a too-fast rate", bursts( 2, 30 * SEC, "3", 0, 0, 0 ) == 1 );
 
 	if( fails ){
 		printf( "  => %d check(s) FAILED\n", fails );
